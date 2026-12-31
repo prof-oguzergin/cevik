@@ -243,6 +243,7 @@ public:
 
   void add_sleep_counters(long n) final;
   void run_cycle_hook() final;
+  bool promises_hold() const final;
   std::string shadow_name() const final { return NAME; }
 
   long operate() final;
