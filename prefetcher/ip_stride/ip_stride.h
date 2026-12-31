@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #ifndef IP_STRIDE_H
 #define IP_STRIDE_H
 
@@ -53,6 +54,7 @@ public:
   uint32_t prefetcher_cache_fill(champsim::address addr, long set, long way, bool prefetch, champsim::address evicted_addr, uint32_t metadata_in) override;
   void prefetcher_initialize() override {}
   void prefetcher_cycle_operate() override;
+  bool prefetcher_cycle_is_idle() const override { return !active_lookahead.has_value(); }
   void prefetcher_final_stats() override {}
   void prefetcher_branch_operate(champsim::address /*ip*/, uint8_t /*branch_type*/, champsim::address /*branch_target*/) override {}
   ip_stride(champsim::modules::ModuleBuilder builder)

@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #ifndef REPLACEMENT_SRRIP_H
 #define REPLACEMENT_SRRIP_H
 
@@ -28,6 +29,7 @@ struct srrip : public champsim::modules::replacement {
   srrip(champsim::modules::cache_module* cache, long sets_, long ways_);
 
   void initialize_replacement() override {}
+  bool replacement_keeps_blocks() const override { return true; }
   long find_victim(uint32_t triggering_cpu, uint64_t instr_id, long set, const champsim::cache_block* current_set, champsim::address ip,
                    champsim::address full_addr, access_type type) override;
   void update_replacement_state(uint32_t triggering_cpu, long set, long way, champsim::address full_addr, champsim::address ip, champsim::address victim_addr,

@@ -22,7 +22,6 @@
 #include <cmath>
 #include <cstddef>  // for size_t
 #include <cstdint>  // for uint64_t, uint32_t, uint8_t
-#include <deque>    // for deque
 #include <iterator> // for end
 #include <limits>
 #include <optional>
@@ -31,7 +30,6 @@
 #include "address.h"
 #include "channel.h"
 #include "chrono.h"
-#include "deque_replacements.h"
 #include "dram_stats.h"
 #include "extent_set.h"
 #include "operable.h"
@@ -111,9 +109,8 @@ struct DRAM_CHANNEL final : public champsim::operable {
     champsim::address data{};
     champsim::chrono::clock::time_point ready_time = champsim::chrono::clock::time_point::max();
 
-    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
-    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
-
+    champsim::instr_range* waiting = nullptr;
+    champsim::small_vector<champsim::channel*, 2> return_channels{};
     std::size_t bank_index = 0; // bank_request_index() of the address
 
     explicit request_type(const champsim::request& req);
@@ -154,6 +151,7 @@ struct DRAM_CHANNEL final : public champsim::operable {
   bool write_mode = false;
   // What has to be looked at again: new requests have arrived, the occupancy has changed, the candidates have changed, a refresh is in progress
   bool has_new_requests = false, recount_queues = true, rescan_queue = true, refresh_pending = false;
+  uint64_t rejected_writes = 0; // writes that found the WQ full in this cycle
   std::size_t wq_count = 0, rq_count = 0;
   champsim::chrono::clock::time_point dbus_cycle_available{};
 
@@ -183,6 +181,11 @@ struct DRAM_CHANNEL final : public champsim::operable {
   DRAM_CHANNEL::queue_type::iterator schedule_packet();
   long service_packet(DRAM_CHANNEL::queue_type::iterator pkt);
 
+  static void respond(request_type& p, champsim::address data);
+  void compute_wake_time();
+  void add_sleep_counters(long n) final;
+  std::string shadow_name() const final { return "DRAM channel"; }
+
   void initialize() final;
   long operate() final;
   void begin_phase() final;
@@ -200,10 +203,11 @@ class MEMORY_CONTROLLER : public champsim::modules::memory_controller_module
   using request_type = typename channel_type::request_type;
   using response_type = typename channel_type::response_type;
   std::vector<channel_type*> queues;
+  std::vector<champsim::channel*> upper_channels;
   const champsim::data::bytes channel_width;
 
   void initiate_requests();
-  bool add_rq(const request_type& packet, champsim::modules::channel_module* ul);
+  bool add_rq(const request_type& packet, champsim::channel* ul);
   bool add_wq(const request_type& packet);
 
   const DRAM_ADDRESS_MAPPING address_mapping;
@@ -215,6 +219,8 @@ public:
   std::vector<DRAM_CHANNEL> channels;
 
   MEMORY_CONTROLLER(champsim::modules::ModuleBuilder builder);
+  void add_sleep_counters(long n) final;
+  std::string shadow_name() const final { return "DRAM"; }
 
   void initialize() final;
   long operate() final;

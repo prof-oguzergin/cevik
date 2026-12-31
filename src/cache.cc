@@ -47,33 +47,25 @@ auto CACHE::operator=(CACHE&& /*other*/) -> CACHE&
 
 CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref, bool skip)
     : address(req.address), v_address(req.v_address), data(req.data), ip(req.ip), instr_id(req.instr_id), pf_metadata(req.pf_metadata), cpu(req.cpu),
-      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), instr_depend_on_me(req.instr_depend_on_me)
+      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), waiting(req.waiting_ranges())
 {
 }
 
 CACHE::fill_type::fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued)
     : address(req.address), v_address(req.v_address), ip(req.ip), instr_id(req.instr_id), cpu(req.cpu), type(req.type),
-      prefetch_from_this(req.prefetch_from_this), time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
+      prefetch_from_this(req.prefetch_from_this), time_enqueued(_time_enqueued), waiting(req.waiting), return_mask(req.return_mask)
 {
 }
 
 CACHE::fill_type CACHE::fill_type::merge(const fill_type& predecessor, const fill_type& successor)
 {
-  decltype(instr_depend_on_me) merged_instr{};
-  decltype(to_return) merged_return{};
-
-  std::set_union(std::begin(predecessor.instr_depend_on_me), std::end(predecessor.instr_depend_on_me), std::begin(successor.instr_depend_on_me),
-                 std::end(successor.instr_depend_on_me), std::back_inserter(merged_instr));
-  std::set_union(std::begin(predecessor.to_return), std::end(predecessor.to_return), std::begin(successor.to_return), std::end(successor.to_return),
-                 std::back_inserter(merged_return));
-
   fill_type retval{(successor.type == access_type::PREFETCH) ? predecessor : successor};
 
   // set the time enqueued to the predecessor unless its a demand into prefetch, in which case we use the successor
   retval.time_enqueued =
       ((successor.type != access_type::PREFETCH && predecessor.type == access_type::PREFETCH)) ? successor.time_enqueued : predecessor.time_enqueued;
-  retval.instr_depend_on_me = merged_instr;
-  retval.to_return = merged_return;
+  retval.waiting = champsim::instr_range::merge(predecessor.waiting, successor.waiting);
+  retval.return_mask = predecessor.return_mask | successor.return_mask;
   retval.data_promise = predecessor.data_promise;
 
   if constexpr (champsim::debug_print) {
@@ -189,10 +181,7 @@ bool CACHE::handle_fill(const fill_type& fill)
     sim_stats.total_miss_latency_cycles += (current_time - (fill.time_enqueued + clock_period)) / clock_period;
   sim_stats.fill.increment(std::pair{fill.type, fill.cpu});
 
-  response_type response{fill.address, fill.v_address, fill.data_promise->data, metadata_thru, fill.instr_depend_on_me};
-  for (auto* ret : fill.to_return) {
-    ret->push_back(response);
-  }
+  respond(fill.return_mask, response_type{fill.address, fill.v_address, fill.data_promise->data, metadata_thru, fill.waiting});
 
   return true;
 }
@@ -226,10 +215,7 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
   if (hit) {
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
-    response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me};
-    for (auto* ret : handle_pkt.to_return) {
-      ret->push_back(response);
-    }
+    respond(handle_pkt.return_mask, response_type{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.waiting});
 
     way->dirty |= (handle_pkt.type == access_type::WRITE);
 
@@ -259,7 +245,6 @@ auto CACHE::forward_packet(const tag_lookup_type& handle_pkt) const -> request_t
   fwd_pkt.instr_id = handle_pkt.instr_id;
   fwd_pkt.ip = handle_pkt.ip;
 
-  fwd_pkt.instr_depend_on_me = handle_pkt.instr_depend_on_me;
   fwd_pkt.response_requested = (!handle_pkt.prefetch_from_this || !handle_pkt.skip_fill);
 
   return fwd_pkt;
@@ -280,11 +265,13 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
   bool mshr_full = (MSHR.size() == MSHR_SIZE);
 
   // check inflight fills
-  if (fill_entry == MSHR.end()) {
+  bool found = fill_entry != MSHR.end();
+  if (!found) {
     fill_entry = std::find_if(inflight_fills.begin(), inflight_fills.end(), matches_address(handle_pkt.address));
+    found = fill_entry != inflight_fills.end();
   }
 
-  if (fill_entry != inflight_fills.end()) // miss or fill already inflight
+  if (found) // miss or fill already inflight
   {
     if (fill_entry->type == access_type::PREFETCH && handle_pkt.type != access_type::PREFETCH) {
       // Mark the prefetch as useful
@@ -342,13 +329,16 @@ bool CACHE::handle_write(const tag_lookup_type& handle_pkt)
 template <bool UpdateRequest>
 auto CACHE::initiate_tag_check(champsim::modules::channel_module* ul)
 {
-  return [time = current_time + (warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY), ul](const auto& entry) {
+  uint64_t bit = 0;
+  if constexpr (UpdateRequest)
+    bit = uint64_t{1} << std::distance(upper_channels.begin(), std::find(upper_channels.begin(), upper_channels.end(), ul));
+  return [time = current_time + (warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY), ul, bit](const auto& entry) {
     CACHE::tag_lookup_type retval{entry};
     retval.event_cycle = time;
 
     if constexpr (UpdateRequest) {
       if (entry.response_requested) {
-        retval.to_return = {&ul->get_returned()};
+        retval.return_mask = bit;
       }
     } else {
       (void)ul; // supress warning about ul being unused
@@ -356,11 +346,25 @@ auto CACHE::initiate_tag_check(champsim::modules::channel_module* ul)
 
     if constexpr (champsim::debug_print) {
       fmt::print("[TAG] initiate_tag_check instr_id: {} address: {} v_address: {} type: {} response_requested: {}\n", retval.instr_id, retval.address,
-                 retval.v_address, access_type_names.at(champsim::to_underlying(retval.type)), !std::empty(retval.to_return));
+                 retval.v_address, access_type_names.at(champsim::to_underlying(retval.type)), retval.return_mask != 0);
     }
 
     return retval;
   };
+}
+
+void CACHE::respond(uint64_t return_mask, const response_type& r)
+{
+  if (return_mask == 0) {
+    champsim::instr_range::release(r.waiting);
+    return;
+  }
+  for (; return_mask & (return_mask - 1); return_mask &= return_mask - 1) { // all but the last one get a copy
+    auto copied = r;
+    copied.waiting = champsim::instr_range::copy(r.waiting);
+    upper_channels[static_cast<std::size_t>(__builtin_ctzll(return_mask))]->respond(copied);
+  }
+  upper_channels[static_cast<std::size_t>(__builtin_ctzll(return_mask))]->respond(r);
 }
 
 long CACHE::operate()
@@ -597,6 +601,7 @@ void CACHE::finish_packet(const response_type& packet)
     std::iter_swap(mshr_entry, std::begin(MSHR));
   inflight_fills.push_back(std::move(MSHR.front()));
   MSHR.pop_front();
+  champsim::instr_range::release(packet.waiting);
 }
 
 void CACHE::finish_translation(const response_type& packet)
@@ -630,6 +635,7 @@ void CACHE::finish_translation(const response_type& packet)
     inflight_tag_check.push_back(std::move(entry));
   });
   translation_stash.erase(std::begin(translation_stash), matched_end);
+  champsim::instr_range::release(packet.waiting);
 }
 
 void CACHE::issue_translation(tag_lookup_type& q_entry) const
@@ -647,7 +653,6 @@ void CACHE::issue_translation(tag_lookup_type& q_entry) const
     fwd_pkt.instr_id = q_entry.instr_id;
     fwd_pkt.ip = q_entry.ip;
 
-    fwd_pkt.instr_depend_on_me = q_entry.instr_depend_on_me;
     fwd_pkt.is_translated = true;
 
     q_entry.translate_issued = lower_translate->add_rq(fwd_pkt);

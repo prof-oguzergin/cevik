@@ -17,13 +17,10 @@
 
 #include "channel.h"
 
-#include <cassert>
 #include <fmt/core.h>
 
-#include "cache.h"
 #include "champsim.h"
 #include "defaults.hpp"
-#include "instruction.h"
 #include "util/to_underlying.h" // for to_underlying
 
 champsim::channel::channel() : channel(champsim::modules::ModuleBuilder{"default_channel", "DEFAULT_CHANNEL", champsim::defaults::default_channel()}) {}
@@ -36,19 +33,33 @@ champsim::channel::channel(champsim::modules::ModuleBuilder builder)
 {
 }
 
-template <typename R>
-bool champsim::channel::do_add_queue(R& queue, std::size_t queue_size, const typename R::value_type& packet)
+champsim::channel* champsim::channel::from_module(champsim::modules::channel_module* c)
 {
-  // check occupancy
-  if (std::size(queue) >= queue_size) {
-    return false; // cannot handle this request
+  if (c == nullptr) return nullptr;
+  auto* r = dynamic_cast<channel*>(c);
+  if (r == nullptr) {
+    fmt::print("[CHANNEL] ERROR: only the DEFAULT_CHANNEL model is supported in this build\n");
+    std::exit(-1);
   }
+  return r;
+}
 
-  // Insert the packet ahead of the translation misses
-  queue.push_back(packet);
-
+namespace
+{
+bool enqueue(champsim::flat_queue<champsim::request>& q, std::size_t capacity, const champsim::request& p, uint64_t& accesses, uint64_t& accepted,
+             uint64_t& rejected, champsim::operable* receiver)
+{
+  ++accesses;
+  if (std::size(q) >= capacity) {
+    ++rejected;
+    return false;
+  }
+  q.push_back(p);
+  ++accepted;
+  if (receiver != nullptr) receiver->wake_time = {};
   return true;
 }
+} // namespace
 
 bool champsim::channel::add_rq(const request_type& packet)
 {
@@ -56,18 +67,7 @@ bool champsim::channel::add_rq(const request_type& packet)
     fmt::print("[channel_rq] {} instr_id: {} address: {} v_address: {} type: {}\n", __func__, packet.instr_id, packet.address, packet.v_address,
                access_type_names.at(champsim::to_underlying(packet.type)));
   }
-
-  sim_stats.RQ_ACCESS++;
-
-  auto result = do_add_queue(RQ, RQ_SIZE, packet);
-
-  if (result) {
-    sim_stats.RQ_TO_CACHE++;
-  } else {
-    sim_stats.RQ_FULL++;
-  }
-
-  return result;
+  return enqueue(RQ, RQ_SIZE, packet, sim_stats.RQ_ACCESS, sim_stats.RQ_TO_CACHE, sim_stats.RQ_FULL, receiver);
 }
 
 bool champsim::channel::add_wq(const request_type& packet)
@@ -76,18 +76,7 @@ bool champsim::channel::add_wq(const request_type& packet)
     fmt::print("[channel_wq] {} instr_id: {} address: {} v_address: {} type: {}\n", __func__, packet.instr_id, packet.address, packet.v_address,
                access_type_names.at(champsim::to_underlying(packet.type)));
   }
-
-  sim_stats.WQ_ACCESS++;
-
-  auto result = do_add_queue(WQ, WQ_SIZE, packet);
-
-  if (result) {
-    sim_stats.WQ_TO_CACHE++;
-  } else {
-    sim_stats.WQ_FULL++;
-  }
-
-  return result;
+  return enqueue(WQ, WQ_SIZE, packet, sim_stats.WQ_ACCESS, sim_stats.WQ_TO_CACHE, sim_stats.WQ_FULL, receiver);
 }
 
 bool champsim::channel::add_pq(const request_type& packet)
@@ -96,29 +85,7 @@ bool champsim::channel::add_pq(const request_type& packet)
     fmt::print("[channel_pq] {} instr_id: {} address: {} v_address: {} type: {}\n", __func__, packet.instr_id, packet.address, packet.v_address,
                access_type_names.at(champsim::to_underlying(packet.type)));
   }
-
-  sim_stats.PQ_ACCESS++;
-
-  auto result = do_add_queue(PQ, PQ_SIZE, packet);
-  if (result) {
-    sim_stats.PQ_TO_CACHE++;
-  } else {
-    sim_stats.PQ_FULL++;
-  }
-
-  return result;
+  return enqueue(PQ, PQ_SIZE, packet, sim_stats.PQ_ACCESS, sim_stats.PQ_TO_CACHE, sim_stats.PQ_FULL, receiver);
 }
-
-std::size_t champsim::channel::rq_occupancy() const { return std::size(RQ); }
-
-std::size_t champsim::channel::wq_occupancy() const { return std::size(WQ); }
-
-std::size_t champsim::channel::pq_occupancy() const { return std::size(PQ); }
-
-std::size_t champsim::channel::rq_size() const { return RQ_SIZE; }
-
-std::size_t champsim::channel::wq_size() const { return WQ_SIZE; }
-
-std::size_t champsim::channel::pq_size() const { return PQ_SIZE; }
 
 champsim::modules::channel_module::register_module<champsim::channel> default_channel_module("DEFAULT_CHANNEL");

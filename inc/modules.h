@@ -37,8 +37,8 @@
 #include "cache_stats.h"
 #include "champsim.h"
 #include "core_stats.h"
-#include "deque_replacements.h"
 #include "dram_stats.h"
+#include "flat_queue.h"
 #include "instruction.h"
 #include "operable.h"
 #include "packet.h"
@@ -559,6 +559,7 @@ struct core_module : public module_base<core_module, environment_module>, public
   /** \cond INTERNAL */
   virtual void push_instruction(ooo_model_instr instr) = 0;
   virtual std::size_t instructions_requested() = 0;
+  // Fills the free space of the input queue from the trace. Returns true if the trace has ended.
   virtual bool fill_from_trace(champsim::tracereader& trace);
   core_module(champsim::chrono::picoseconds clock_period_) : operable(clock_period_) {}
   virtual ~core_module() = default;
@@ -716,10 +717,10 @@ struct channel_module : public module_base<channel_module, environment_module> {
   virtual std::size_t pq_size() const = 0;
 
   // Queue accessors for upper-level iteration
-  virtual champsim::contiguous_deque<request_type>& get_rq() = 0;
-  virtual champsim::contiguous_deque<request_type>& get_wq() = 0;
-  virtual champsim::contiguous_deque<request_type>& get_pq() = 0;
-  virtual champsim::contiguous_deque<response_type>& get_returned() = 0;
+  virtual champsim::flat_queue<request_type>& get_rq() = 0;
+  virtual champsim::flat_queue<request_type>& get_wq() = 0;
+  virtual champsim::flat_queue<request_type>& get_pq() = 0;
+  virtual champsim::flat_queue<response_type>& get_returned() = 0;
 
   // Stats accessors
   virtual stats_type& get_sim_stats() = 0;
@@ -796,6 +797,13 @@ struct prefetcher : public module_base<prefetcher, cache_module> {
   virtual void prefetcher_cycle_operate() = 0;
 
   /**
+   * Return true if prefetcher_cycle_operate() will do nothing in every cycle until the cache next calls another function of this module.
+   * Only then may the cache skip idle cycles without calling it. A module that acts at a certain time must return false while such a time is pending.
+   * The default keeps the hook called on every cycle.
+   */
+  virtual bool prefetcher_cycle_is_idle() const { return false; }
+
+  /**
    * Called at the end of the simulation. Can be used to print statistics.
    */
   virtual void prefetcher_final_stats() = 0;
@@ -843,6 +851,12 @@ private:
 struct replacement : public module_base<replacement, cache_module> {
 
   virtual ~replacement() = default;
+
+  /**
+   * Return true if find_victim() never writes to the blocks of the set (through const_cast). The default makes the cache
+   * re-read the set after every call.
+   */
+  virtual bool replacement_keeps_blocks() const { return false; }
 
   /**
    * Called when the cache is initialized.

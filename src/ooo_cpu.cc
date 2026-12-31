@@ -256,6 +256,11 @@ long O3_CPU::fetch_instruction()
   return progress;
 }
 
+namespace
+{
+constexpr unsigned OWNER_SHIFT = 56;
+}
+
 bool O3_CPU::do_fetch_instruction(champsim::contiguous_deque<ooo_model_instr>::iterator begin, champsim::contiguous_deque<ooo_model_instr>::iterator end)
 {
   CacheBus::request_type fetch_packet;
@@ -263,11 +268,14 @@ bool O3_CPU::do_fetch_instruction(champsim::contiguous_deque<ooo_model_instr>::i
   fetch_packet.instr_id = begin->instr_id;
   fetch_packet.ip = begin->ip;
 
-  std::transform(begin, end, std::back_inserter(fetch_packet.instr_depend_on_me), [](const auto& instr) { return instr.instr_id; });
+  // The top byte holds the owner. The cores draw instruction numbers from one counter, so an interval can include numbers of other cores.
+  const auto owner = uint64_t{cpu} << OWNER_SHIFT;
+  fetch_packet.waiting_begin = owner | begin->instr_id;
+  fetch_packet.waiting_end = owner | (std::prev(end)->instr_id + 1);
 
   if constexpr (champsim::debug_print) {
     fmt::print("[IFETCH] {} instr_id: {} ip: {} dependents: {} event_cycle: {}\n", __func__, begin->instr_id, begin->ip,
-               std::size(fetch_packet.instr_depend_on_me), begin->ready_time.time_since_epoch() / clock_period);
+               std::distance(begin, end), begin->ready_time.time_since_epoch() / clock_period);
   }
 
   return L1I_bus.issue_read(fetch_packet);
@@ -694,9 +702,18 @@ long O3_CPU::handle_memory_return()
        fetch_bw.has_remaining() && l1i_bw.has_remaining() && !L1I_bus.lower_level->get_returned().empty(); l1i_bw.consume()) {
     auto& l1i_entry = L1I_bus.lower_level->get_returned().front();
 
-    while (fetch_bw.has_remaining() && !l1i_entry.instr_depend_on_me.empty()) {
-      auto fetched = std::find_if(std::begin(IFETCH_BUFFER), std::end(IFETCH_BUFFER), ooo_model_instr::matches_id(l1i_entry.instr_depend_on_me.front()));
-      if (fetched != std::end(IFETCH_BUFFER) && champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address} && fetched->fetch_issued) {
+    while (fetch_bw.has_remaining() && l1i_entry.waiting != nullptr) {
+      auto* a = l1i_entry.waiting;
+      constexpr auto id_mask = (uint64_t{1} << OWNER_SHIFT) - 1;
+      auto fetched = std::end(IFETCH_BUFFER);
+      if ((a->begin >> OWNER_SHIFT) == cpu)
+        fetched = std::find_if(std::begin(IFETCH_BUFFER), std::end(IFETCH_BUFFER), [id = a->begin & id_mask](const auto& x) { return x.instr_id >= id; });
+      if (fetched == std::end(IFETCH_BUFFER) || fetched->instr_id >= (a->end & id_mask)) { // no waiting instruction is left in the interval
+        l1i_entry.waiting = champsim::instr_range::release_one(a);
+        continue;
+      }
+      const auto next_id = (a->begin & ~id_mask) | (fetched->instr_id + 1);
+      if (champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address} && fetched->fetch_issued) {
         fetched->fetch_completed = true;
         fetch_bw.consume();
         ++progress;
@@ -706,11 +723,13 @@ long O3_CPU::handle_memory_return()
         }
       }
 
-      l1i_entry.instr_depend_on_me.erase(std::begin(l1i_entry.instr_depend_on_me));
+      a->begin = next_id;
+      if (a->begin >= a->end)
+        l1i_entry.waiting = champsim::instr_range::release_one(a);
     }
 
     // remove this entry if we have serviced all of its instructions
-    if (l1i_entry.instr_depend_on_me.empty()) {
+    if (l1i_entry.waiting == nullptr) {
       L1I_bus.lower_level->get_returned().pop_front();
       ++progress;
     }
@@ -727,6 +746,7 @@ long O3_CPU::handle_memory_return()
         ++progress;
       }
     }
+    champsim::instr_range::release(l1d_it->waiting);
     ++progress;
   }
   L1D_bus.lower_level->get_returned().erase(std::begin(L1D_bus.lower_level->get_returned()), l1d_it);

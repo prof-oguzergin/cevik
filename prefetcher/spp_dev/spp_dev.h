@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #ifndef SPP_H
 #define SPP_H
 
@@ -56,6 +57,7 @@ struct spp_dev : public champsim::modules::prefetcher {
 
   void prefetcher_initialize() override;
   void prefetcher_cycle_operate() override;
+  bool prefetcher_cycle_is_idle() const override { return true; }
   void prefetcher_final_stats() override;
   void prefetcher_branch_operate(champsim::address ip, uint8_t branch_type, champsim::address branch_target) override {}
 

@@ -25,7 +25,6 @@
 #include "deadlock.h"
 #include "instruction.h"
 #include "util/bits.h" // for lg2, bitmask
-#include "util/span.h"
 #include "util/units.h"
 
 MEMORY_CONTROLLER::MEMORY_CONTROLLER(champsim::modules::ModuleBuilder builder)
@@ -37,6 +36,10 @@ MEMORY_CONTROLLER::MEMORY_CONTROLLER(champsim::modules::ModuleBuilder builder)
                       builder.get_parameter<std::size_t>("columns"), builder.get_parameter<std::size_t>("ranks"), builder.get_parameter<std::size_t>("rows")),
       data_bus_period(builder.get_parameter<champsim::chrono::picoseconds>("dbus_period"))
 {
+  for (auto* q : queues) {
+    upper_channels.push_back(champsim::channel::from_module(q));
+    upper_channels.back()->receiver = this;
+  }
   auto num_channels = address_mapping.channels();
   for (std::size_t i{0}; i < num_channels; ++i) {
     channels.emplace_back(data_bus_period, builder.get_parameter<champsim::chrono::picoseconds>("mc_period"), builder.get_parameter<std::size_t>("n_rp"),
@@ -100,32 +103,65 @@ auto DRAM_ADDRESS_MAPPING::make_slicer(champsim::data::bytes channel_width, std:
 long MEMORY_CONTROLLER::operate()
 {
   long progress{0};
+  state_changed = false;
 
   initiate_requests();
 
+  auto earliest = time_point::max();
+  sleep_is_progress = false;
   for (auto& channel : channels) {
-    progress += channel._operate();
+    progress += channel.step();
+    earliest = std::min(earliest, channel.wake_time);
+    sleep_is_progress |= channel.sleep_is_progress;
   }
+  // The channels run on the clock of this unit. It sleeps if all of them sleep and if it accepted no request in this cycle.
+  wake_time = state_changed ? time_point{} : earliest;
+  has_sleep_counters = true;
+  if (wake_time <= current_time)
+    sleep_is_progress = false;
 
   return progress;
 }
 
+void MEMORY_CONTROLLER::add_sleep_counters(long n)
+{
+  for (auto& channel : channels) {
+    channel.sim_stats.WQ_FULL += static_cast<unsigned>(n) * static_cast<unsigned>(channel.rejected_writes);
+    if (channel.has_sleep_counters)
+      channel.add_sleep_counters(n);
+    channel.current_time += n * channel.clock_period;
+  }
+}
+
+void DRAM_CHANNEL::respond(request_type& p, champsim::address data)
+{
+  response_type response{p.address, p.v_address, data, p.pf_metadata, p.waiting};
+  const auto n = std::size(p.return_channels);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i + 1 < n)
+      response.waiting = champsim::instr_range::copy(p.waiting);
+    else
+      response.waiting = p.waiting;
+    p.return_channels[i]->respond(response);
+  }
+  if (n == 0)
+    champsim::instr_range::release(p.waiting);
+}
+
 long DRAM_CHANNEL::operate()
 {
-  if (!has_new_requests && !recount_queues && wq_count == 0 && rq_count == 0 && !write_mode && !refresh_pending && current_time < last_refresh + tREF)
+  if (CHAMPSIM_EARLY_RETURN && !CHAMPSIM_SLEEP && !has_new_requests && !recount_queues && wq_count == 0 && rq_count == 0 && !write_mode && !refresh_pending
+      && current_time < last_refresh + tREF)
     return 0;
 
   long progress{0};
+  state_changed = false;
 
-  if (warmup) {
+  if (warmup && (has_new_requests || wq_count + rq_count > 0 || recount_queues)) {
     recount_queues = rescan_queue = true;
     for (auto& entry : RQ) {
       if (entry.has_value()) {
-        response_type response{entry->address, entry->v_address, entry->data, entry->pf_metadata, entry->instr_depend_on_me};
-        for (auto* ret : entry.value().to_return) {
-          ret->push_back(response);
-        }
-
+        respond(*entry, entry->data);
         ++progress;
         entry.reset();
       }
@@ -144,17 +180,59 @@ long DRAM_CHANNEL::operate()
     check_read_collision();
     has_new_requests = false;
     recount_queues = rescan_queue = true;
+    state_changed = true;
   }
   progress += finish_dbus_request();
   swap_write_mode();
-  progress += schedule_refresh();
+  const auto refresh_progress = schedule_refresh();
+  progress += refresh_progress;
   progress += populate_dbus();
   if (rescan_queue && (write_mode ? wq_count : rq_count) > 0) {
     rescan_queue = false;
     progress += service_packet(schedule_packet());
   }
 
+  wake_time = {};
+  sleep_is_progress = false;
+  if (CHAMPSIM_SLEEP && progress == refresh_progress && !state_changed)
+    compute_wake_time();
   return progress;
+}
+
+// There was no progress, apart from an ongoing refresh: compute the time of the next event
+void DRAM_CHANNEL::compute_wake_time()
+{
+  auto earliest = last_refresh + tREF;
+  if (active_request != std::end(bank_request))
+    earliest = std::min(earliest, active_request->ready_time);
+  auto next_bank_ready = time_point::max(); // the earliest bank that waits for the data bus
+  bool refreshing = false;
+  for (const auto& b : bank_request) {
+    if (b.under_refresh) {
+      refreshing = true;
+      earliest = std::min(earliest, b.ready_time);
+    }
+    if (b.valid)
+      next_bank_ready = std::min(next_bank_ready, b.ready_time);
+  }
+  has_sleep_counters = next_bank_ready <= current_time; // the data bus is busy, and every cycle is counted
+  if (!has_sleep_counters)
+    earliest = std::min(earliest, next_bank_ready);
+  else if (active_request == std::end(bank_request))
+    earliest = std::min(earliest, dbus_cycle_available);
+  sleep_is_progress = refreshing;
+  wake_time = earliest;
+}
+
+void DRAM_CHANNEL::add_sleep_counters(long n)
+{
+  const auto bus_free_time = active_request != std::end(bank_request) ? active_request->ready_time : dbus_cycle_available;
+  auto t = current_time;
+  for (long i = 0; i < n; ++i) {
+    t += clock_period;
+    sim_stats.dbus_cycle_congested += (bus_free_time - t) / data_bus_period;
+  }
+  sim_stats.dbus_count_congested += static_cast<uint64_t>(n);
 }
 
 long DRAM_CHANNEL::finish_dbus_request()
@@ -162,11 +240,7 @@ long DRAM_CHANNEL::finish_dbus_request()
   long progress{0};
 
   if (active_request != std::end(bank_request) && active_request->ready_time <= current_time) {
-    response_type response{active_request->pkt->value().address, active_request->pkt->value().v_address, active_request->pkt->value().data,
-                           active_request->pkt->value().pf_metadata, active_request->pkt->value().instr_depend_on_me};
-    for (auto* ret : active_request->pkt->value().to_return) {
-      ret->push_back(response);
-    }
+    respond(active_request->pkt->value(), active_request->pkt->value().data);
 
     active_request->valid = false;
     recount_queues = rescan_queue = true;
@@ -187,6 +261,7 @@ long DRAM_CHANNEL::schedule_refresh()
   bool schedule_refresh = current_time >= last_refresh + tREF;
   // if so, record stats
   if (schedule_refresh) {
+    state_changed = true;
     last_refresh = current_time;
     refresh_row += DRAM_ROWS_PER_REFRESH;
     sim_stats.refresh_cycles++;
@@ -242,6 +317,7 @@ void DRAM_CHANNEL::swap_write_mode()
   // Change modes if the queues are unbalanced
   if ((!write_mode && (wq_occu >= DRAM_WRITE_HIGH_WM || (rq_occu == 0 && wq_occu > 0)))
       || (write_mode && (wq_occu == 0 || (rq_occu > 0 && wq_occu < DRAM_WRITE_LOW_WM)))) {
+    state_changed = true;
     // Reset scheduled requests
     for (auto it = std::begin(bank_request); it != std::end(bank_request); ++it) {
       // Leave active request on the data bus
@@ -418,6 +494,7 @@ void MEMORY_CONTROLLER::begin_phase()
 {
   std::size_t chan_idx = 0;
   for (auto& chan : channels) {
+    chan.wake_time = {};
     DRAM_CHANNEL::stats_type new_stats;
     new_stats.name = "Channel " + std::to_string(chan_idx++);
     chan.sim_stats = new_stats;
@@ -481,37 +558,27 @@ void DRAM_CHANNEL::check_read_collision()
       };
       // write forward
       if (auto wq_it = std::find_if(std::begin(WQ), std::end(WQ), checker); wq_it != std::end(WQ)) {
-        response_type response{rq_it->value().address, rq_it->value().v_address, wq_it->value().data, rq_it->value().pf_metadata,
-                               rq_it->value().instr_depend_on_me};
-        for (auto* ret : rq_it->value().to_return) {
-          ret->push_back(response);
-        }
+        respond(rq_it->value(), wq_it->value().data);
 
         rq_it->reset();
 
       }
       // backwards check
       else if (auto found = std::find_if(std::begin(RQ), rq_it, checker); found != rq_it) {
-        auto instr_copy = std::move(found->value().instr_depend_on_me);
-        auto ret_copy = std::move(found->value().to_return);
-
-        std::set_union(std::begin(instr_copy), std::end(instr_copy), std::begin(rq_it->value().instr_depend_on_me), std::end(rq_it->value().instr_depend_on_me),
-                       std::back_inserter(found->value().instr_depend_on_me));
-        std::set_union(std::begin(ret_copy), std::end(ret_copy), std::begin(rq_it->value().to_return), std::end(rq_it->value().to_return),
-                       std::back_inserter(found->value().to_return));
+        found->value().waiting = champsim::instr_range::merge(found->value().waiting, rq_it->value().waiting);
+        for (auto* c : rq_it->value().return_channels)
+          if (std::find(std::begin(found->value().return_channels), std::end(found->value().return_channels), c) == std::end(found->value().return_channels))
+            found->value().return_channels.push_back(c);
 
         rq_it->reset();
 
       }
       // forwards check
       else if (found = std::find_if(std::next(rq_it), std::end(RQ), checker); found != std::end(RQ)) {
-        auto instr_copy = std::move(found->value().instr_depend_on_me);
-        auto ret_copy = std::move(found->value().to_return);
-
-        std::set_union(std::begin(instr_copy), std::end(instr_copy), std::begin(rq_it->value().instr_depend_on_me), std::end(rq_it->value().instr_depend_on_me),
-                       std::back_inserter(found->value().instr_depend_on_me));
-        std::set_union(std::begin(ret_copy), std::end(ret_copy), std::begin(rq_it->value().to_return), std::end(rq_it->value().to_return),
-                       std::back_inserter(found->value().to_return));
+        found->value().waiting = champsim::instr_range::merge(found->value().waiting, rq_it->value().waiting);
+        for (auto* c : rq_it->value().return_channels)
+          if (std::find(std::begin(found->value().return_channels), std::end(found->value().return_channels), c) == std::end(found->value().return_channels))
+            found->value().return_channels.push_back(c);
 
         rq_it->reset();
       } else {
@@ -523,27 +590,34 @@ void DRAM_CHANNEL::check_read_collision()
 
 void MEMORY_CONTROLLER::initiate_requests()
 {
-  // Initiate read requests
-  for (auto* ul : queues) {
-    for (auto q : {std::ref(ul->get_rq()), std::ref(ul->get_pq())}) {
-      auto [begin, end] = champsim::get_span_p(std::cbegin(q.get()), std::cend(q.get()), [ul, this](const auto& pkt) { return this->add_rq(pkt, ul); });
-      q.get().erase(begin, end);
-    }
-
+  for (auto& channel : channels)
+    channel.rejected_writes = 0;
+  for (auto* ul : upper_channels) {
+    // Initiate read requests
+    std::size_t n = 0;
+    while (n < std::size(ul->RQ) && add_rq(ul->RQ[n], ul)) ++n;
+    ul->take_rq(n);
+    state_changed |= n > 0;
+    n = 0;
+    while (n < std::size(ul->PQ) && add_rq(ul->PQ[n], ul)) ++n;
+    ul->take_pq(n);
+    state_changed |= n > 0;
     // Initiate write requests
-    auto [wq_begin, wq_end] = champsim::get_span_p(std::cbegin(ul->get_wq()), std::cend(ul->get_wq()), [this](const auto& pkt) { return this->add_wq(pkt); });
-    ul->get_wq().erase(wq_begin, wq_end);
+    n = 0;
+    while (n < std::size(ul->WQ) && add_wq(ul->WQ[n])) ++n;
+    ul->take_wq(n);
+    state_changed |= n > 0;
   }
 }
 
 DRAM_CHANNEL::request_type::request_type(const champsim::request& req)
-    : pf_metadata(req.pf_metadata), address(req.address), v_address(req.address), data(req.data), instr_depend_on_me(req.instr_depend_on_me)
+    : pf_metadata(req.pf_metadata), address(req.address), v_address(req.address), data(req.data), waiting(req.waiting_ranges())
 {
   asid[0] = req.asid[0];
   asid[1] = req.asid[1];
 }
 
-bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::modules::channel_module* ul)
+bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::channel* ul)
 {
   auto& channel = channels[address_mapping.get_channel(packet.address)];
 
@@ -555,8 +629,9 @@ bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::modules::ch
     rq_it->value().ready_time = current_time;
     rq_it->value().bank_index = channel.bank_request_index(packet.address);
     channel.has_new_requests = true;
+    channel.wake_time = {};
     if (packet.response_requested)
-      rq_it->value().to_return = {&ul->get_returned()};
+      rq_it->value().return_channels = {ul};
 
     return true;
   }
@@ -577,11 +652,13 @@ bool MEMORY_CONTROLLER::add_wq(const request_type& packet)
     wq_it->value().ready_time = current_time;
     wq_it->value().bank_index = channel.bank_request_index(packet.address);
     channel.has_new_requests = true;
+    channel.wake_time = {};
 
     return true;
   }
 
   ++channel.sim_stats.WQ_FULL;
+  ++channel.rejected_writes;
   return false;
 }
 

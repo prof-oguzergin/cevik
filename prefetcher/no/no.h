@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #ifndef PREFETCHER_NO_H
 #define PREFETCHER_NO_H
 
@@ -16,6 +17,7 @@ public:
                                     uint32_t metadata_in) override;
   uint32_t prefetcher_cache_fill(champsim::address addr, long set, long way, bool prefetch, champsim::address evicted_addr, uint32_t metadata_in) override;
   void prefetcher_cycle_operate() override {}
+  bool prefetcher_cycle_is_idle() const override { return true; }
   void prefetcher_final_stats() override {}
   void prefetcher_branch_operate(champsim::address ip, uint8_t branch_type, champsim::address branch_target) override {}
 

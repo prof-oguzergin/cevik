@@ -19,7 +19,6 @@
 #define PTW_H
 
 #include <array>
-#include <deque>
 #include <limits>   // for numeric_limits
 #include <optional> // for optional
 #include <string>
@@ -27,10 +26,9 @@
 #include "address.h"
 #include "bandwidth.h"
 #include "channel.h"
-#include "deque_replacements.h"
+#include "flat_queue.h"
 #include "msl/lru_table.h"
 #include "operable.h"
-#include "waitable.h"
 
 class PageTableWalker : public champsim::modules::page_table_walker_module
 {
@@ -53,10 +51,11 @@ class PageTableWalker : public champsim::modules::page_table_walker_module
   struct mshr_type {
     champsim::address address{};
     champsim::address v_address{};
-    champsim::waitable<champsim::address> data{};
+    champsim::address data{};
+    champsim::chrono::clock::time_point ready_time = champsim::chrono::clock::time_point::max();
 
-    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
-    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
+    champsim::instr_range* waiting = nullptr;
+    champsim::channel* return_channel = nullptr;
 
     uint32_t pf_metadata = 0;
     uint32_t cpu = std::numeric_limits<uint32_t>::max();
@@ -67,14 +66,19 @@ class PageTableWalker : public champsim::modules::page_table_walker_module
     mshr_type(const request_type& req, std::size_t level);
   };
 
-  champsim::contiguous_deque<mshr_type> MSHR;
-  champsim::contiguous_deque<mshr_type> finished;
-  champsim::contiguous_deque<mshr_type> completed;
+  champsim::flat_queue<mshr_type> MSHR;
+  champsim::flat_queue<mshr_type> finished;
+  champsim::flat_queue<mshr_type> completed;
 
   std::vector<channel_type*> upper_levels;
   channel_type* lower_level;
 
-  std::optional<mshr_type> handle_read(const request_type& pkt, channel_type* ul);
+  std::vector<champsim::channel*> upper_channels;
+  champsim::channel* lower_channel = nullptr;
+  bool may_sleep = false;
+  std::vector<mshr_type> next_steps{};
+
+  std::optional<mshr_type> handle_read(const request_type& pkt, champsim::channel* ul);
   std::optional<mshr_type> handle_fill(const mshr_type& fill_mshr);
   std::optional<mshr_type> step_translation(const mshr_type& source);
 
@@ -94,6 +98,7 @@ public:
   explicit PageTableWalker(champsim::modules::ModuleBuilder builder);
 
   long operate() final;
+  std::string shadow_name() const final { return NAME; }
 
   void begin_phase() final;
   void print_deadlock() final;

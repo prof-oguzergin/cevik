@@ -26,7 +26,6 @@
 #include "deadlock.h"
 #include "instruction.h"
 #include "util/bits.h" // for bitmask, lg2, splice_bits
-#include "util/span.h"
 #include "vmem.h"
 
 PageTableWalker::PageTableWalker(champsim::modules::ModuleBuilder builder)
@@ -39,6 +38,15 @@ PageTableWalker::PageTableWalker(champsim::modules::ModuleBuilder builder)
       vmem(builder.get_parameter<champsim::modules::vmem_module*>("vmem")),
       CR3_addr(vmem->get_pte_pa(builder.get_parameter<uint32_t>("cpu"), champsim::page_number{}, vmem->get_pt_levels()).first)
 {
+  for (auto* ul : upper_levels) {
+    if (auto* c = champsim::channel::from_module(ul); c != nullptr) {
+      upper_channels.push_back(c);
+      c->receiver = this;
+    }
+  }
+  lower_channel = champsim::channel::from_module(lower_level);
+  if (lower_channel != nullptr) // null only in test configurations
+    lower_channel->senders.push_back(this);
   auto local_pscl_dims = builder.get_parameter<std::vector<std::array<uint32_t, 3>>>("pscl_dims");
   auto pt_levels = vmem->get_pt_levels();
   // Valid PSCL levels are [2, pt_levels]. Level 1 is never cached (handle_fill
@@ -67,14 +75,14 @@ PageTableWalker::PageTableWalker(champsim::modules::ModuleBuilder builder)
 }
 
 PageTableWalker::mshr_type::mshr_type(const request_type& req, std::size_t level)
-    : address(req.address), v_address(req.v_address), instr_depend_on_me(req.instr_depend_on_me), pf_metadata(req.pf_metadata), cpu(req.cpu),
+    : address(req.address), v_address(req.v_address), waiting(req.waiting_ranges()), pf_metadata(req.pf_metadata), cpu(req.cpu),
       translation_level(level)
 {
   asid[0] = req.asid[0];
   asid[1] = req.asid[1];
 }
 
-auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* ul) -> std::optional<mshr_type>
+auto PageTableWalker::handle_read(const request_type& handle_pkt, champsim::channel* ul) -> std::optional<mshr_type>
 {
   pscl_entry walk_init = {handle_pkt.v_address, CR3_addr, std::size(pscl)};
   const auto lookup = walk_init;
@@ -90,7 +98,7 @@ auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* 
   fwd_mshr.address = champsim::address{champsim::splice(champsim::page_number{walk_init.ptw_addr}, champsim::page_offset{walk_offset})};
   fwd_mshr.v_address = handle_pkt.address;
   if (handle_pkt.response_requested) {
-    fwd_mshr.to_return = {&ul->get_returned()};
+    fwd_mshr.return_channel = ul;
   }
 
   if constexpr (champsim::debug_print) {
@@ -98,7 +106,9 @@ auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* 
                walk_offset.to<int>(), walk_init.level, current_time.time_since_epoch() / clock_period);
   }
 
-  return step_translation(fwd_mshr);
+  auto result = step_translation(fwd_mshr);
+  if (!result.has_value()) champsim::instr_range::release(fwd_mshr.waiting); // the request stays in the queue and is tried again
+  return result;
 }
 
 auto PageTableWalker::handle_fill(const mshr_type& fill_mshr) -> std::optional<mshr_type>
@@ -106,15 +116,15 @@ auto PageTableWalker::handle_fill(const mshr_type& fill_mshr) -> std::optional<m
   if constexpr (champsim::debug_print) {
     champsim::dynamic_extent pte_offset_extent{champsim::data::bits{LOG2_PAGE_SIZE}, champsim::data::bits{champsim::lg2(pte_entry::byte_multiple)}};
     fmt::print("[{}] {} address: {} v_address: {} data: {} pt_page_offset: {} translation_level: {} cycle: {}\n", NAME, __func__, fill_mshr.address,
-               fill_mshr.v_address, *fill_mshr.data, champsim::address_slice{pte_offset_extent, fill_mshr.data.value()}.to<int>(), fill_mshr.translation_level,
+               fill_mshr.v_address, fill_mshr.data, champsim::address_slice{pte_offset_extent, fill_mshr.data}.to<int>(), fill_mshr.translation_level,
                current_time.time_since_epoch() / clock_period);
   }
 
   const auto pscl_idx = std::size(pscl) - fill_mshr.translation_level;
-  pscl.at(pscl_idx).fill({fill_mshr.v_address, *fill_mshr.data, fill_mshr.translation_level});
+  pscl.at(pscl_idx).fill({fill_mshr.v_address, fill_mshr.data, fill_mshr.translation_level});
 
   mshr_type fwd_mshr = fill_mshr;
-  fwd_mshr.address = *fill_mshr.data;
+  fwd_mshr.address = fill_mshr.data;
   fwd_mshr.translation_level = fill_mshr.translation_level - 1;
 
   return step_translation(fwd_mshr);
@@ -132,7 +142,7 @@ auto PageTableWalker::step_translation(const mshr_type& source) -> std::optional
   packet.is_translated = true;
   packet.type = access_type::TRANSLATION;
 
-  bool success = lower_level->add_rq(packet);
+  bool success = lower_channel->add_rq(packet);
   if (success) {
     return source;
   }
@@ -142,59 +152,51 @@ auto PageTableWalker::step_translation(const mshr_type& source) -> std::optional
 
 long PageTableWalker::operate()
 {
-  // fast exit if there is no work
-  if (lower_level->get_returned().empty() && (completed.empty() || !completed.front().data.is_ready_at(current_time))
-      && (finished.empty() || !finished.front().data.is_ready_at(current_time))
-      && std::all_of(std::begin(upper_levels), std::end(upper_levels), [](auto* ul) { return ul->get_rq().empty(); }))
+  if (CHAMPSIM_EARLY_RETURN && !CHAMPSIM_SLEEP && lower_channel->returned.empty() && (completed.empty() || completed.front().ready_time > current_time)
+      && (finished.empty() || finished.front().ready_time > current_time)
+      && std::all_of(std::begin(upper_channels), std::end(upper_channels), [](const auto* ul) { return ul->RQ.empty(); }))
     return 0;
 
   long progress{0};
+  state_changed = false;
 
-  auto is_ready = [time = current_time](const auto& pkt) {
-    return pkt.data.is_ready_at(time);
-  };
-  std::for_each(std::cbegin(lower_level->get_returned()), std::cend(lower_level->get_returned()), [this](const auto& pkt) { this->finish_packet(pkt); });
-  progress += std::distance(std::cbegin(lower_level->get_returned()), std::cend(lower_level->get_returned()));
-  lower_level->get_returned().clear();
-
-  std::vector<mshr_type> next_steps{};
-
-  champsim::bandwidth fill_bw{MAX_FILL};
-  auto [complete_begin, complete_end] = champsim::get_span_p(std::cbegin(completed), std::cend(completed), fill_bw, is_ready);
-  std::for_each(complete_begin, complete_end, [](auto& mshr_entry) {
-    for (auto ret : mshr_entry.to_return) {
-      ret->emplace_back(mshr_entry.v_address, mshr_entry.v_address, *mshr_entry.data, mshr_entry.pf_metadata, mshr_entry.instr_depend_on_me);
-    }
-  });
-  fill_bw.consume(std::distance(complete_begin, complete_end));
-  completed.erase(complete_begin, complete_end);
-
-  auto [mshr_begin, mshr_end] = champsim::get_span_p(std::cbegin(finished), std::cend(finished), fill_bw, is_ready);
-  std::tie(mshr_begin, mshr_end) = champsim::get_span_p(mshr_begin, mshr_end, [&next_steps, this](const auto& pkt) {
-    auto result = this->handle_fill(pkt);
-    if (result.has_value()) {
-      next_steps.emplace_back(*result);
-    }
-    return result.has_value();
-  });
-  fill_bw.consume(std::distance(mshr_begin, mshr_end));
-  finished.erase(mshr_begin, mshr_end);
-
-  champsim::bandwidth tag_bw{MAX_READ};
-  for (auto* ul : upper_levels) {
-    auto [rq_begin, rq_end] = champsim::get_span_p(std::cbegin(ul->get_rq()), std::cend(ul->get_rq()), tag_bw, [&next_steps, ul, this](const auto& pkt) {
-      auto result = this->handle_read(pkt, ul);
-      if (result.has_value()) {
-        next_steps.emplace_back(*result);
-      }
-      return result.has_value();
-    });
-    tag_bw.consume(std::distance(rq_begin, rq_end));
-    ul->get_rq().erase(rq_begin, rq_end);
+  if (!lower_channel->returned.empty()) {
+    for (const auto& pkt : lower_channel->returned) finish_packet(pkt);
+    progress += static_cast<long>(lower_channel->returned.size());
+    lower_channel->returned.clear();
   }
 
-  MSHR.insert(std::cend(MSHR), std::begin(next_steps), std::end(next_steps));
-  progress += fill_bw.amount_consumed() + tag_bw.amount_consumed();
+  next_steps.clear();
+  const auto now = current_time;
+  auto fill_bw = champsim::to_underlying(MAX_FILL);
+  std::size_t n = 0;
+  for (; fill_bw > 0 && n < completed.size() && completed[n].ready_time <= now; ++n, --fill_bw, ++progress) {
+    const auto& x = completed[n];
+    if (x.return_channel != nullptr)
+      x.return_channel->respond({x.v_address, x.v_address, x.data, x.pf_metadata, x.waiting});
+  }
+  completed.drop_front(n);
+
+  for (n = 0; fill_bw > 0 && n < finished.size() && finished[n].ready_time <= now; ++n, --fill_bw, ++progress) {
+    state_changed = true; // the order of the paging structure caches changes even if this fails
+    auto result = handle_fill(finished[n]);
+    if (!result.has_value()) break;
+    next_steps.push_back(*result);
+  }
+  finished.drop_front(n);
+
+  auto tag_bw = champsim::to_underlying(MAX_READ);
+  for (auto* ul : upper_channels) {
+    for (n = 0; tag_bw > 0 && n < ul->RQ.size(); ++n, --tag_bw, ++progress) {
+      state_changed = true;
+      auto result = handle_read(ul->RQ[n], ul);
+      if (!result.has_value()) break;
+      next_steps.push_back(*result);
+    }
+    ul->take_rq(n);
+  }
+
+  for (const auto& x : next_steps) MSHR.push_back(x);
 
   if constexpr (champsim::debug_print) {
     if (progress > 0) {
@@ -204,6 +206,13 @@ long PageTableWalker::operate()
     }
   }
 
+  wake_time = {};
+  if (CHAMPSIM_SLEEP && progress == 0 && !state_changed && may_sleep) {
+    auto earliest = time_point::max();
+    if (!completed.empty()) earliest = std::min(earliest, completed.front().ready_time);
+    if (!finished.empty()) earliest = std::min(earliest, finished.front().ready_time);
+    wake_time = earliest;
+  }
   return progress;
 }
 
@@ -218,7 +227,7 @@ void PageTableWalker::finish_packet(const response_type& packet)
                  penalty / this->clock_period);
     }
 
-    return champsim::waitable{ppage, this->current_time + penalty + (this->warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY)};
+    return std::pair{ppage, this->current_time + penalty + (this->warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY)};
   };
 
   auto finish_last_step = [this](const auto& mshr_entry) {
@@ -230,7 +239,7 @@ void PageTableWalker::finish_packet(const response_type& packet)
                  penalty / this->clock_period);
     }
 
-    return champsim::waitable{champsim::address{ppage}, this->current_time + penalty + (this->warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY)};
+    return std::pair{champsim::address{ppage}, this->current_time + penalty + (this->warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY)};
   };
 
   auto matches_addr = [block = champsim::block_number{packet.address}](const auto& x) {
@@ -242,8 +251,9 @@ void PageTableWalker::finish_packet(const response_type& packet)
   auto last_finished = std::partition(std::begin(MSHR), std::end(MSHR), matches_addr);
 
   std::for_each(std::begin(MSHR), last_finished, [is_last_step, finish_step, finish_last_step](auto& mshr_entry) {
-    mshr_entry.data = is_last_step(mshr_entry) ? finish_last_step(mshr_entry) : finish_step(mshr_entry);
+    std::tie(mshr_entry.data, mshr_entry.ready_time) = is_last_step(mshr_entry) ? finish_last_step(mshr_entry) : finish_step(mshr_entry);
   });
+  champsim::instr_range::release(packet.waiting);
 
   std::partition_copy(std::begin(MSHR), last_finished, std::back_inserter(completed), std::back_inserter(finished), is_last_step);
   MSHR.erase(std::begin(MSHR), last_finished);
@@ -251,6 +261,7 @@ void PageTableWalker::finish_packet(const response_type& packet)
 
 void PageTableWalker::begin_phase()
 {
+  may_sleep = lower_channel == nullptr || lower_channel->has_receiver();
   for (auto* ul : upper_levels) {
     channel_type::stats_type ul_new_roi_stats;
     channel_type::stats_type ul_new_sim_stats;

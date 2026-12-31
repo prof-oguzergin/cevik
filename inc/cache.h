@@ -26,7 +26,6 @@
 #include <array>
 #include <cstddef> // for size_t
 #include <cstdint> // for uint64_t, uint32_t, uint8_t
-#include <deque>
 #include <iterator> // for size
 #include <limits>   // for numeric_limits
 #include <memory>
@@ -42,7 +41,7 @@
 #include "champsim.h"
 #include "channel.h"
 #include "chrono.h"
-#include "deque_replacements.h"
+#include "flat_queue.h"
 #include "modules.h"
 #include "operable.h"
 #include "util/to_underlying.h" // for to_underlying
@@ -78,8 +77,8 @@ class CACHE : public champsim::modules::cache_module
 
     champsim::chrono::clock::time_point event_cycle = champsim::chrono::clock::time_point::max();
 
-    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
-    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
+    champsim::instr_range* waiting = nullptr;
+    uint64_t return_mask = 0; // the upper channels that get the response, one bit per entry of upper_channels
 
     explicit tag_lookup_type(const request_type& req) : tag_lookup_type(req, false, false) {}
     tag_lookup_type(const request_type& req, bool local_pref, bool skip);
@@ -106,8 +105,8 @@ public:
 
     champsim::chrono::clock::time_point time_enqueued;
 
-    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
-    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
+    champsim::instr_range* waiting = nullptr;
+    uint64_t return_mask = 0; // the upper channels that get the response, one bit per entry of upper_channels
 
     fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued);
     static fill_type merge(const fill_type& predecessor, const fill_type& successor);
@@ -122,6 +121,8 @@ private:
   void finish_translation(const response_type& packet);
 
   void issue_translation(tag_lookup_type& q_entry) const;
+  std::vector<champsim::channel*> upper_channels; // the upper channels in a fixed order
+  void respond(uint64_t return_mask, const response_type& r);
 
 public:
   using BLOCK = champsim::cache_block;
@@ -146,9 +147,9 @@ private:
   auto matches_address(champsim::address address) const;
   request_type forward_packet(const tag_lookup_type& handle_pkt) const;
 
-  champsim::contiguous_deque<tag_lookup_type> internal_PQ{};
-  champsim::contiguous_deque<tag_lookup_type> inflight_tag_check{};
-  champsim::contiguous_deque<tag_lookup_type> translation_stash{};
+  champsim::flat_queue<tag_lookup_type> internal_PQ{};
+  champsim::flat_queue<tag_lookup_type> inflight_tag_check{};
+  champsim::flat_queue<tag_lookup_type> translation_stash{};
 
   std::vector<champsim::modules::prefetcher*> pref_module_pimpl;
   std::vector<champsim::modules::replacement*> repl_module_pimpl;
@@ -176,8 +177,8 @@ public:
 
   stats_type sim_stats, roi_stats;
 
-  champsim::contiguous_deque<fill_type> MSHR;
-  champsim::contiguous_deque<fill_type> inflight_fills;
+  champsim::flat_queue<fill_type> MSHR;
+  champsim::flat_queue<fill_type> inflight_fills;
 
   long operate() final;
   void initialize() final;
@@ -275,6 +276,8 @@ public:
     // Construct replacement submodules
     for (const auto& sub : builder.get_submodules("replacement"))
       repl_module_pimpl.push_back(champsim::modules::replacement::create_instance(sub, static_cast<champsim::modules::cache_module*>(this)));
+    for (auto* ul : upper_levels)
+      upper_channels.push_back(champsim::channel::from_module(ul));
   }
 
   CACHE(const CACHE&) = delete;

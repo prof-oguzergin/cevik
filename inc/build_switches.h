@@ -25,6 +25,11 @@
 #define CHAMPSIM_SLEEP 0
 #endif
 
+// 1: a cache, page table walker or DRAM channel without work returns at the start of its update, as in the baseline. Only for measurements without sleeping.
+#ifndef CHAMPSIM_EARLY_RETURN
+#define CHAMPSIM_EARLY_RETURN 0
+#endif
+
 // 1: a cache looks up tags in a contiguous array. 0: it reads them from the block records.
 #ifndef CHAMPSIM_TAG_ARRAY
 #define CHAMPSIM_TAG_ARRAY 1

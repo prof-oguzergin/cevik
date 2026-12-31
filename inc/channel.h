@@ -18,30 +18,23 @@
 #ifndef CHANNEL_H
 #define CHANNEL_H
 
-#include <array>
 #include <cstdint>
-#include <deque>
 #include <limits>
-#include <string_view>
 #include <vector>
 
 #include "access_type.h"
 #include "address.h"
 #include "cache_stats.h"
 #include "champsim.h"
-#include "deque_replacements.h"
+#include "flat_queue.h"
 #include "modules.h"
 #include "packet.h"
 
 namespace champsim
 {
 
-class channel : public champsim::modules::channel_module
+class channel final : public champsim::modules::channel_module
 {
-
-  template <typename R>
-  bool do_add_queue(R& queue, std::size_t queue_size, const typename R::value_type& packet);
-
   std::size_t RQ_SIZE = std::numeric_limits<std::size_t>::max();
   std::size_t PQ_SIZE = std::numeric_limits<std::size_t>::max();
   std::size_t WQ_SIZE = std::numeric_limits<std::size_t>::max();
@@ -53,33 +46,52 @@ public:
   using request_type = request;
   using stats_type = cache_queue_stats;
 
-  champsim::contiguous_deque<request_type> RQ{}, PQ{}, WQ{};
-  champsim::contiguous_deque<response_type> returned{};
+  flat_queue<request_type> RQ{}, PQ{}, WQ{};
+  flat_queue<response_type> returned{};
 
   stats_type sim_stats{}, roi_stats{};
+
+  // A channel wakes the receiver when a request arrives. It wakes the senders when a response arrives or when a full queue has space again. A module
+  // of an unknown type does not register as the receiver. The units above such a channel never sleep, because nothing may wake them (has_receiver).
+  operable* receiver = nullptr;
+  std::vector<operable*> senders{};
+  bool has_receiver() const { return receiver != nullptr; }
+  void wake_senders() { for (auto* v : senders) v->wake_time = {}; }
+  void respond(const response_type& r) { returned.push_back(r); wake_senders(); }
+  // The receiver took n requests from the front of the queue
+  void take(flat_queue<request_type>& q, std::size_t capacity, std::size_t n)
+  {
+    if (n == 0) return;
+    if (q.size() >= capacity) wake_senders();
+    q.drop_front(n);
+  }
+  void take_rq(std::size_t n) { take(RQ, RQ_SIZE, n); }
+  void take_wq(std::size_t n) { take(WQ, WQ_SIZE, n); }
+  void take_pq(std::size_t n) { take(PQ, PQ_SIZE, n); }
+  static channel* from_module(champsim::modules::channel_module* c);
 
   channel();
   channel(champsim::modules::ModuleBuilder builder);
 
-  bool add_rq(const request_type& packet) override;
-  bool add_wq(const request_type& packet) override;
-  bool add_pq(const request_type& packet) override;
+  bool add_rq(const request_type& packet) final;
+  bool add_wq(const request_type& packet) final;
+  bool add_pq(const request_type& packet) final;
 
-  [[nodiscard]] std::size_t rq_occupancy() const override;
-  [[nodiscard]] std::size_t wq_occupancy() const override;
-  [[nodiscard]] std::size_t pq_occupancy() const override;
+  [[nodiscard]] std::size_t rq_occupancy() const final { return std::size(RQ); }
+  [[nodiscard]] std::size_t wq_occupancy() const final { return std::size(WQ); }
+  [[nodiscard]] std::size_t pq_occupancy() const final { return std::size(PQ); }
 
-  [[nodiscard]] std::size_t rq_size() const override;
-  [[nodiscard]] std::size_t wq_size() const override;
-  [[nodiscard]] std::size_t pq_size() const override;
+  [[nodiscard]] std::size_t rq_size() const final { return RQ_SIZE; }
+  [[nodiscard]] std::size_t wq_size() const final { return WQ_SIZE; }
+  [[nodiscard]] std::size_t pq_size() const final { return PQ_SIZE; }
 
-  champsim::contiguous_deque<request_type>& get_rq() override { return RQ; }
-  champsim::contiguous_deque<request_type>& get_wq() override { return WQ; }
-  champsim::contiguous_deque<request_type>& get_pq() override { return PQ; }
-  champsim::contiguous_deque<response_type>& get_returned() override { return returned; }
+  flat_queue<request_type>& get_rq() final { return RQ; }
+  flat_queue<request_type>& get_wq() final { return WQ; }
+  flat_queue<request_type>& get_pq() final { return PQ; }
+  flat_queue<response_type>& get_returned() final { return returned; }
 
-  stats_type& get_sim_stats() override { return sim_stats; }
-  stats_type& get_roi_stats() override { return roi_stats; }
+  stats_type& get_sim_stats() final { return sim_stats; }
+  stats_type& get_roi_stats() final { return roi_stats; }
 };
 } // namespace champsim
 
