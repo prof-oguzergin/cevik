@@ -127,7 +127,12 @@ void O3_CPU::compute_wake_time()
       earliest = x;
   };
   finished_instrs.for_each_from(rob_begin, [&](uint64_t i) { consider(ring[i].ready_time); return true; });
-  static_assert(!CHAMPSIM_SLEEP); // the core cannot sleep in this version
+  if (lq_may_issue)
+    for (const auto& x : LQ)
+      if (x.has_value() && x->producer_id == std::numeric_limits<uint64_t>::max() && !x->fetch_issued && x->ready_time != time_point::max())
+        consider(x->ready_time + duration{1});
+  if (auto it = std::partition_point(std::begin(SQ), std::end(SQ), [](const auto& x) { return x.fetch_issued; }); it != std::end(SQ))
+    consider(it->ready_time);
   if (schedule_cursor != dispatch_begin)
     consider(instr_at(schedule_cursor).ready_time);
   if (dispatch_begin != decode_begin)
@@ -613,7 +618,12 @@ long O3_CPU::operate_lsq()
 
   const auto complete_id = (rob_begin == dispatch_begin) ? std::numeric_limits<uint64_t>::max() : instr_at(rob_begin).instr_id;
   auto do_complete = [time = current_time, finished = LSQ_ENTRY::precedes(complete_id), this](const auto& x) {
-    return finished(x) && x.ready_time <= time && this->do_complete_store(x);
+    if (!(finished(x) && x.ready_time <= time))
+      return false;
+    if (this->do_complete_store(x))
+      return true;
+    ++rejected_stores;
+    return false;
   };
 
   auto unfetched_begin = std::partition_point(std::begin(SQ), std::end(SQ), [](const auto& x) { return x.fetch_issued; });
@@ -644,6 +654,7 @@ long O3_CPU::operate_lsq()
           lq_entry->fetch_issued = true;
           continue;
         }
+        ++rejected_loads;
       }
       lq_may_issue = true;
     }

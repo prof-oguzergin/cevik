@@ -40,13 +40,15 @@ public:
   // unit itself. A message from another unit resets it to 0. A unit that does not know this protocol, such as a core or cache written by a user,
   // never sets wake_time and is updated in every cycle.
   time_point wake_time{};
-  bool has_sleep_counters = false; // some counters increase in every cycle of the sleep
-  bool sleep_is_progress = false;  // ChampSim counts these cycles as progress (DRAM refresh)
-  bool sleep_needs_hook = false;   // a module hook has to be called in every cycle
-  bool state_changed = false;      // operate() changed state or called a module without counting progress
+  bool has_sleep_counters = false;  // some counters increase in every cycle of the sleep
+  bool sleep_is_progress = false;   // ChampSim counts these cycles as progress (DRAM refresh)
+  bool sleep_needs_hook = false;    // a module hook has to be called in every cycle
+  bool hook_issued_request = false; // the hook issued a request in this cycle
+  bool state_changed = false;       // operate() changed state or called a module without counting progress
   // Adds the counters of the n cycles after current_time
   virtual void add_sleep_counters(long /*n*/) {}
   virtual void run_cycle_hook() {}
+  virtual bool promises_hold() const { return true; } // during sleep: do the modules still say that their hooks are idle
   virtual std::string shadow_name() const { return "unit"; }
 
   // Shadow mode (CHAMPSIM_SHADOW=1): a sleeping unit is updated anyway. If it had work, the sleep was not justified, and this is reported. The output
