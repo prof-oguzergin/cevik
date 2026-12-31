@@ -248,7 +248,6 @@ public:
         L1D_bus(builder.get_parameter<uint8_t>("cpu"), builder.get_parameter<champsim::modules::channel_module*>("data_queues")),
         l1i(builder.get_parameter<champsim::modules::cache_module*>("l1i"))
   {
-    ROB.reserve(ROB_SIZE);
     // Construct branch predictor submodules
     for (const auto& sub : builder.get_submodules("branch_predictor"))
       branch_module_pimpl.push_back(champsim::modules::branch_predictor::create_instance(sub, static_cast<champsim::modules::core_module*>(this)));
