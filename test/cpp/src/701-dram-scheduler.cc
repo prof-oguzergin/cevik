@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #include <algorithm>
 #include <catch.hpp>
 #include <cfenv>
@@ -14,11 +15,12 @@ std::vector<uint64_t> dram_test(MEMORY_CONTROLLER* uut, std::vector<champsim::ch
   auto ins_begin = std::begin(uut->channels[0].RQ);
   // load requests into controller
   std::transform(std::cbegin(*packet_stream), std::cend(*packet_stream), std::cbegin(*arriv_time), ins_begin,
-                 [period = uut->clock_period, start_time](auto pkt, uint64_t cycle) {
+                 [period = uut->clock_period, start_time, uut](auto pkt, uint64_t cycle) {
                    auto r_pkt = DRAM_CHANNEL::request_type{pkt};
                    r_pkt.forward_checked = false;
                    r_pkt.scheduled = false;
                    r_pkt.ready_time = start_time + cycle * period;
+                   r_pkt.bank_index = uut->channels[0].bank_request_index(pkt.address);
                    return r_pkt;
                  });
 
@@ -28,6 +30,9 @@ std::vector<uint64_t> dram_test(MEMORY_CONTROLLER* uut, std::vector<champsim::ch
 
   while (std::any_of(std::begin(scheduled_order), std::end(scheduled_order), [](auto x) { return x == 0; })) {
     // operate mem controller
+    uut->channels[0].has_new_requests = true; // this test writes directly to the queue, so the controller has to search in every cycle
+    uut->channels[0].wake_time = {};
+    uut->wake_time = {};
     uut->_operate();
     // get scheduled requests
     std::vector<bool> next_scheduled{};
