@@ -22,7 +22,7 @@
 // 1: a unit without work sleeps until a known time or an incoming message, and the clock skips cycles in which all units sleep.
 // 0: every unit is updated in every cycle.
 #ifndef CHAMPSIM_SLEEP
-#define CHAMPSIM_SLEEP 0
+#define CHAMPSIM_SLEEP 1
 #endif
 
 // 1: a cache, page table walker or DRAM channel without work returns at the start of its update, as in the baseline. Only for measurements without sleeping.
