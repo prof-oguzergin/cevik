@@ -36,6 +36,8 @@
 long O3_CPU::operate()
 {
   long progress{0};
+  state_changed = false;
+  rejected_fetches = rejected_loads = rejected_stores = 0;
   progress += retire_rob();                    // retire
   progress += complete_inflight_instruction(); // finalize execution
   progress += execute_instruction();           // execute instructions
@@ -51,7 +53,55 @@ long O3_CPU::operate()
   progress += check_dib();
   initialize_instruction();
 
+  wake_time = {};
+  if (CHAMPSIM_SLEEP && progress == 0 && !state_changed && may_sleep)
+    compute_wake_time();
   return progress;
+}
+
+// There was no progress: compute the earliest time at which a condition becomes true by itself. All other conditions depend on a channel or on new
+// instructions, and these wake the core.
+void O3_CPU::compute_wake_time()
+{
+  auto earliest = time_point::max();
+  auto consider = [&earliest, now = current_time](time_point x) {
+    if (x > now && x < earliest)
+      earliest = x;
+  };
+  for (const auto* x : finished_instrs)
+    consider(x->ready_time);
+  if (lq_may_issue)
+    for (const auto& x : LQ)
+      if (x.has_value() && x->producer_id == std::numeric_limits<uint64_t>::max() && !x->fetch_issued && x->ready_time != time_point::max())
+        consider(x->ready_time + champsim::chrono::clock::duration{1});
+  if (auto it = std::partition_point(std::begin(SQ), std::end(SQ), [](const auto& x) { return x.fetch_issued; }); it != std::end(SQ))
+    consider(it->ready_time);
+  if (num_scheduled < static_cast<long>(std::size(ROB)))
+    consider(std::next(std::begin(ROB), num_scheduled)->ready_time);
+  if (!DISPATCH_BUFFER.empty())
+    consider(DISPATCH_BUFFER.front().ready_time);
+  if (!DECODE_BUFFER.empty())
+    consider(DECODE_BUFFER.front().ready_time);
+  if (!DIB_HIT_BUFFER.empty())
+    consider(DIB_HIT_BUFFER.front().ready_time);
+  if (!IFETCH_BUFFER.empty())
+    consider(IFETCH_BUFFER.front().ready_time);
+  consider(fetch_resume_time);
+  has_sleep_counters = (rejected_fetches | rejected_loads | rejected_stores) != 0;
+  wake_time = earliest;
+}
+
+void O3_CPU::add_sleep_counters(long n)
+{
+  const auto cycles = static_cast<uint64_t>(n);
+  auto& fetch_stats = l1i_channel->sim_stats;
+  fetch_stats.RQ_ACCESS += cycles * rejected_fetches;
+  fetch_stats.RQ_FULL += cycles * rejected_fetches;
+  auto& data_stats = l1d_channel->sim_stats;
+  data_stats.RQ_ACCESS += cycles * rejected_loads;
+  data_stats.RQ_FULL += cycles * rejected_loads;
+  data_stats.WQ_ACCESS += cycles * rejected_stores;
+  data_stats.WQ_FULL += cycles * rejected_stores;
 }
 
 void O3_CPU::initialize()
@@ -63,6 +113,7 @@ void O3_CPU::initialize()
 
 void O3_CPU::begin_phase()
 {
+  may_sleep = listeners_use_retire_count_only && l1i_channel != nullptr && l1i_channel->has_receiver() && l1d_channel != nullptr && l1d_channel->has_receiver();
   begin_phase_instr = num_retired;
   begin_phase_time = current_time;
 
@@ -96,6 +147,7 @@ void O3_CPU::initialize_instruction()
   bool stop_fetch = false;
   while (current_time >= fetch_resume_time && instrs_to_read_this_cycle.has_remaining() && !stop_fetch && !std::empty(input_queue)) {
     instrs_to_read_this_cycle.consume();
+    state_changed = true;
 
     stop_fetch = do_init_instruction(input_queue.front());
 
@@ -173,7 +225,11 @@ bool O3_CPU::do_predict_branch(ooo_model_instr& arch_instr)
   return stop_fetch;
 }
 
-void O3_CPU::push_instruction(ooo_model_instr instr) { input_queue.push_back(std::move(instr)); }
+void O3_CPU::push_instruction(ooo_model_instr instr) 
+{
+  input_queue.push_back(std::move(instr));
+  wake_time = {};
+}
 
 std::size_t O3_CPU::instructions_requested() { return IN_QUEUE_SIZE - static_cast<long>(std::size(input_queue)); }
 
@@ -248,6 +304,8 @@ long O3_CPU::fetch_instruction()
     if (success) {
       std::for_each(l1i_req_begin, l1i_req_end, [](auto& x) { x.fetch_issued = true; });
       ++progress;
+    } else {
+      ++rejected_fetches;
     }
 
     l1i_req_begin = std::find_if(l1i_req_end, std::end(IFETCH_BUFFER), fetch_ready);
@@ -558,7 +616,12 @@ long O3_CPU::operate_lsq()
 
   const auto complete_id = std::empty(ROB) ? std::numeric_limits<uint64_t>::max() : ROB.front().instr_id;
   auto do_complete = [time = current_time, finished = LSQ_ENTRY::precedes(complete_id), this](const auto& x) {
-    return finished(x) && x.ready_time <= time && this->do_complete_store(x);
+    if (!(finished(x) && x.ready_time <= time))
+      return false;
+    if (this->do_complete_store(x))
+      return true;
+    ++rejected_stores;
+    return false;
   };
 
   auto unfetched_begin = std::partition_point(std::begin(SQ), std::end(SQ), [](const auto& x) { return x.fetch_issued; });
@@ -589,6 +652,7 @@ long O3_CPU::operate_lsq()
           lq_entry->fetch_issued = true;
           continue;
         }
+        ++rejected_loads;
       }
       lq_may_issue = true;
     }
@@ -704,6 +768,7 @@ long O3_CPU::handle_memory_return()
 
     while (fetch_bw.has_remaining() && l1i_entry.waiting != nullptr) {
       auto* a = l1i_entry.waiting;
+      state_changed = true;
       constexpr auto id_mask = (uint64_t{1} << OWNER_SHIFT) - 1;
       auto fetched = std::end(IFETCH_BUFFER);
       if ((a->begin >> OWNER_SHIFT) == cpu)

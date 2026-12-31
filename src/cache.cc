@@ -547,7 +547,9 @@ long CACHE::operate()
     progress += static_cast<long>(num_finished);
   }
 
+  const auto pq_size_before = std::size(internal_PQ);
   impl_prefetcher_cycle_operate();
+  hook_issued_request = std::size(internal_PQ) != pq_size_before;
   compute_wake_time(progress);
   return progress;
 }
@@ -555,9 +557,8 @@ long CACHE::operate()
 void CACHE::compute_wake_time(long progress)
 {
   wake_time = {};
-  if (!CHAMPSIM_SLEEP || progress != 0 || state_changed || !may_sleep) return;
+  if (!CHAMPSIM_SLEEP || progress != 0 || state_changed || hook_issued_request || !may_sleep) return;
   sleep_needs_hook = !std::all_of(pref_module_pimpl.begin(), pref_module_pimpl.end(), [](const auto* p) { return p->prefetcher_cycle_is_idle(); });
-  if (!internal_PQ.empty() && sleep_needs_hook) return; // the hook may have issued a request in this cycle
   auto earliest = time_point::max();
   if (!inflight_fills.empty()) earliest = std::min(earliest, inflight_fills.entries.front().ready_time);
   if (!inflight_tag_check.empty()) earliest = std::min(earliest, inflight_tag_check.front().event_cycle);
@@ -580,6 +581,11 @@ void CACHE::add_sleep_counters(long n)
 }
 
 void CACHE::run_cycle_hook() { impl_prefetcher_cycle_operate(); }
+
+bool CACHE::promises_hold() const
+{
+  return sleep_needs_hook || std::all_of(pref_module_pimpl.begin(), pref_module_pimpl.end(), [](const auto* p) { return p->prefetcher_cycle_is_idle(); });
+}
 
 // LCOV_EXCL_START exclude deprecated function
 uint64_t CACHE::get_set(uint64_t address) const { return static_cast<uint64_t>(get_set_index(champsim::address{address})); }

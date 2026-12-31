@@ -129,6 +129,13 @@ public:
   std::vector<std::optional<LSQ_ENTRY>> LQ;
   champsim::contiguous_deque<LSQ_ENTRY> SQ;
 
+  // sleep
+  bool may_sleep = false;
+  champsim::channel *l1i_channel = nullptr, *l1d_channel = nullptr;
+  uint64_t rejected_fetches = 0, rejected_loads = 0, rejected_stores = 0;
+  void add_sleep_counters(long n) final;
+  void compute_wake_time();
+
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;
   champsim::bandwidth::maximum_type FETCH_WIDTH, DECODE_WIDTH, DISPATCH_WIDTH, SCHEDULER_SIZE, EXEC_WIDTH, DIB_INORDER_WIDTH;
@@ -249,6 +256,12 @@ public:
         l1i(builder.get_parameter<champsim::modules::cache_module*>("l1i"))
   {
     ROB.reserve(ROB_SIZE);
+    l1i_channel = champsim::channel::from_module(L1I_bus.lower_level);
+    l1d_channel = champsim::channel::from_module(L1D_bus.lower_level);
+    if (l1i_channel != nullptr)
+      l1i_channel->senders.push_back(this);
+    if (l1d_channel != nullptr && l1d_channel != l1i_channel)
+      l1d_channel->senders.push_back(this);
     // Construct branch predictor submodules
     for (const auto& sub : builder.get_submodules("branch_predictor"))
       branch_module_pimpl.push_back(champsim::modules::branch_predictor::create_instance(sub, static_cast<champsim::modules::core_module*>(this)));

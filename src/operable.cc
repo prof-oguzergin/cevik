@@ -40,8 +40,14 @@ long champsim::operable::operate_in_shadow()
   ++shadow_updates;
   const auto expected_wake_time = wake_time;
   const bool had_sleep_counters = has_sleep_counters, was_progress = sleep_is_progress, needed_hook = sleep_needs_hook;
+  if (!promises_hold())
+    report_shadow_violation(shadow_name(), "the prefetcher withdrew its promise while the unit slept",
+                            static_cast<long>(current_time.time_since_epoch() / clock_period));
   const long progress = operate();
-  if ((progress != 0) != was_progress || wake_time != expected_wake_time || has_sleep_counters != had_sleep_counters || sleep_needs_hook != needed_hook)
+  // the hook of a sleeping unit may issue a request, which wakes the unit
+  const bool woken_by_hook = needed_hook && hook_issued_request && !state_changed;
+  if ((progress != 0) != was_progress || (wake_time != expected_wake_time && !woken_by_hook) || has_sleep_counters != had_sleep_counters
+      || (sleep_needs_hook && !needed_hook))
     report_shadow_violation(shadow_name(), "a sleeping unit had work", static_cast<long>(current_time.time_since_epoch() / clock_period));
   return progress;
 }
