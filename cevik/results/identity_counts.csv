@@ -1,0 +1,4 @@
+set,pairs,identical
+"random configurations, with and without shadow mode",600,600
+"replacement policy that writes to blocks, with and without shadow mode",12,12
+"prefetchers with a correct promise, with and without shadow mode",24,24

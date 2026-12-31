@@ -1,3 +1,5 @@
+> **This is Cevik, a faster version of ChampSim with identical output.** It is a fork and not the official ChampSim repository. [CEVIK.md](CEVIK.md) describes the differences, the promises that a module can make, and the tests. The text below is the README of ChampSim.
+
 # ChampSim
 
 ![GitHub](https://img.shields.io/github/license/ChampSim/ChampSim)
