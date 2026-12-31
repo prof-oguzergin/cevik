@@ -127,6 +127,9 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   champsim::bounded_array<champsim::address, 4> destination_memory = {};
   champsim::bounded_array<champsim::address, 4> source_memory = {};
 
+  // internal links of the core
+  std::array<uint32_t, 4> next_waiter{}; // next node that waits for the same register (ring slot * 4 + source index)
+
 private:
   template <typename T>
   ooo_model_instr(T instr, std::array<uint8_t, 2> local_asid) : ip(instr.ip), is_branch(instr.is_branch), branch_taken(instr.branch_taken), asid(local_asid)

@@ -8,7 +8,6 @@
 #include <vector>
 #include <fmt/chrono.h>
 
-#include "deque_replacements.h"
 #include "events.h"
 #include "instruction.h"
 
@@ -70,8 +69,8 @@ inline void handle_event<Event::BEGIN_PHASE>(Heartbeat* hb, [[maybe_unused]] boo
 }
 
 template <>
-inline void handle_event<Event::RETIRE>(Heartbeat* hb, uint32_t& cpu, champsim::ring_deque<ooo_model_instr>::const_iterator& begin,
-                                        champsim::ring_deque<ooo_model_instr>::const_iterator& end, uint64_t& current_cycles)
+inline void handle_event<Event::RETIRE>(Heartbeat* hb, uint32_t& cpu, std::deque<ooo_model_instr>::const_iterator& begin,
+                                        std::deque<ooo_model_instr>::const_iterator& end, uint64_t& current_cycles)
 {
   hb->retire(cpu, static_cast<uint64_t>(std::distance(begin, end)), current_cycles);
 }

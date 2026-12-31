@@ -24,32 +24,30 @@
 #endif
 
 #include <array>
-#include <bitset>
 #include <deque>
+#include <functional>
 #include <limits>
-#include <memory>
 #include <optional>
-#include <queue>
-#include <stdexcept>
-#include <type_traits>
+#include <string>
 #include <vector>
 
 #include "bandwidth.h"
 #include "champsim.h"
 #include "channel.h"
 #include "core_stats.h"
+#include "flat_queue.h"
 #include "deque_replacements.h"
 #include "instruction.h"
 #include "modules.h"
-#include "msl/lru_table.h"
 #include "operable.h"
 #include "register_allocator.h"
+#include "tracereader.h"
 #include "util/to_underlying.h"
 
 class CACHE;
 class CacheBus
 {
-  using channel_type = champsim::modules::channel_module;
+  using channel_type = champsim::channel;
   using request_type = typename channel_type::request_type;
   using response_type = typename channel_type::response_type;
 
@@ -59,7 +57,7 @@ class CacheBus
   friend class O3_CPU;
 
 public:
-  CacheBus(uint32_t cpu_idx, champsim::modules::channel_module* ll) : lower_level(ll), cpu(cpu_idx) {}
+  CacheBus(uint32_t cpu_idx, champsim::modules::channel_module* ll) : lower_level(champsim::channel::from_module(ll)), cpu(cpu_idx) {}
   bool issue_read(request_type& packet);
   bool issue_write(request_type& packet);
 };
@@ -75,23 +73,26 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
   uint64_t producer_id = std::numeric_limits<uint64_t>::max();
   std::vector<std::reference_wrapper<std::optional<LSQ_ENTRY>>> lq_depend_on_me{};
 
-  LSQ_ENTRY(champsim::address addr, champsim::program_ordered<LSQ_ENTRY>::id_type id, champsim::address ip, std::array<uint8_t, 2> asid);
-  void finish(ooo_model_instr& rob_entry) const;
-  ooo_model_instr& finish(champsim::ring_deque<ooo_model_instr>::iterator begin, champsim::ring_deque<ooo_model_instr>::iterator end) const;
+  LSQ_ENTRY(champsim::address addr, champsim::program_ordered<LSQ_ENTRY>::id_type id, champsim::address local_ip, std::array<uint8_t, 2> local_asid)
+      : champsim::program_ordered<LSQ_ENTRY>{id}, virtual_address(addr), ip(local_ip), asid(local_asid)
+  {
+  }
 };
 
 // cpu
-class O3_CPU : public champsim::modules::core_module
+class O3_CPU final : public champsim::modules::core_module
 {
 public:
+  using time_point = champsim::chrono::clock::time_point;
+  using duration = champsim::chrono::clock::duration;
   uint32_t cpu = 0;
 
   // cycle
-  champsim::chrono::clock::time_point begin_phase_time{};
+  time_point begin_phase_time{};
   long long begin_phase_instr = 0;
-  champsim::chrono::clock::time_point finish_phase_time{};
+  time_point finish_phase_time{};
   long long finish_phase_instr = 0;
-  champsim::chrono::clock::time_point last_heartbeat_time{};
+  time_point last_heartbeat_time{};
   long long last_heartbeat_instr = 0;
 
   // instruction
@@ -103,56 +104,116 @@ public:
 
   stats_type roi_stats{}, sim_stats{};
 
-  // instruction buffer
-  struct dib_shift {
-    champsim::data::bits shamt;
-    auto operator()(champsim::address val) const { return val.slice_upper(shamt); }
+  // Decoded instruction buffer with the behavior of lru_table. The tags are contiguous, and the entry that was used last is tried first.
+  struct dib_type {
+    std::size_t num_sets, num_ways;
+    unsigned index_shift;
+    uint64_t access_count = 0;
+    std::vector<uint64_t> last_used, tags;
+    std::size_t last_slot = 0;
+    dib_type(std::size_t s, std::size_t w, unsigned shift) : num_sets(s), num_ways(w), index_shift(shift), last_used(s * w), tags(s * w) {}
+    bool find(uint64_t tag)
+    {
+      if (tags.empty()) return false;
+      if (last_used[last_slot] > 0 && tags[last_slot] == tag) return true;
+      const auto base = (tag % num_sets) * num_ways;
+      for (std::size_t i = base; i < base + num_ways; ++i)
+        if (tags[i] == tag && last_used[i] > 0) {
+          last_slot = i;
+          return true;
+        }
+      return false;
+    }
+    bool check_hit(champsim::address ip)
+    {
+      if (!find(ip.to<uint64_t>() >> index_shift)) return false;
+      last_used[last_slot] = ++access_count;
+      return true;
+    }
+    void fill(champsim::address ip)
+    {
+      if (tags.empty()) return;
+      const auto tag = ip.to<uint64_t>() >> index_shift;
+      if (!find(tag)) {
+        const auto base = (tag % num_sets) * num_ways;
+        last_slot = base;
+        for (std::size_t i = base + 1; i < base + num_ways; ++i)
+          if (last_used[i] < last_used[last_slot]) last_slot = i;
+        tags[last_slot] = tag;
+      }
+      last_used[last_slot] = ++access_count;
+    }
   };
-  using dib_type = champsim::msl::lru_table<champsim::address, dib_shift, dib_shift>;
   dib_type DIB;
-
-  // reorder buffer, load/store queue, register file
-  champsim::contiguous_deque<ooo_model_instr> IFETCH_BUFFER;
-  champsim::contiguous_deque<ooo_model_instr> DISPATCH_BUFFER;
-  champsim::contiguous_deque<ooo_model_instr> DECODE_BUFFER;
-  champsim::ring_deque<ooo_model_instr> ROB;
-  champsim::contiguous_deque<ooo_model_instr> DIB_HIT_BUFFER;
-
-  // instructions that can execute and instructions that have finished, both in program order, and counters
-  std::vector<ooo_model_instr*> ready_instrs, finished_instrs;
-  long num_scheduled = 0, num_unexecuted = 0; // number of scheduled instructions at the front of the ROB, and how many of them are not executed
-  std::size_t lq_occupancy = 0;               // number of occupied LQ entries
-  bool lq_may_issue = false, predict_branches_only = false;
-  static void insert_in_order(std::vector<ooo_model_instr*>& v, ooo_model_instr& x);
-  void check_finished(ooo_model_instr& x);
-
-  std::vector<std::optional<LSQ_ENTRY>> LQ;
-  champsim::contiguous_deque<LSQ_ENTRY> SQ;
 
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;
-  champsim::bandwidth::maximum_type FETCH_WIDTH, DECODE_WIDTH, DISPATCH_WIDTH, SCHEDULER_SIZE, EXEC_WIDTH, DIB_INORDER_WIDTH;
-  champsim::bandwidth::maximum_type LQ_WIDTH, SQ_WIDTH;
-  champsim::bandwidth::maximum_type RETIRE_WIDTH;
-  champsim::chrono::clock::duration BRANCH_MISPREDICT_PENALTY;
-  champsim::chrono::clock::duration DISPATCH_LATENCY;
-  champsim::chrono::clock::duration DECODE_LATENCY;
-  champsim::chrono::clock::duration SCHEDULING_LATENCY;
-  champsim::chrono::clock::duration EXEC_LATENCY;
-  champsim::chrono::clock::duration DIB_HIT_LATENCY;
+  long FETCH_WIDTH, DECODE_WIDTH, DISPATCH_WIDTH, SCHEDULER_SIZE, EXEC_WIDTH, DIB_INORDER_WIDTH;
+  long LQ_WIDTH, SQ_WIDTH;
+  long RETIRE_WIDTH;
+  duration BRANCH_MISPREDICT_PENALTY;
+  duration DISPATCH_LATENCY;
+  duration DECODE_LATENCY;
+  duration SCHEDULING_LATENCY;
+  duration EXEC_LATENCY;
+  duration DIB_HIT_LATENCY;
 
-  champsim::bandwidth::maximum_type L1I_BANDWIDTH, L1D_BANDWIDTH;
+  long L1I_BANDWIDTH, L1D_BANDWIDTH;
+  const long IN_QUEUE_SIZE;
+
+  // All instructions are in one ring. The stages fill and drain in program order, so each stage is an interval between two cursors. An instruction
+  // enters the next stage when a cursor moves past it, and its record is never copied:
+  //   [rob_begin, dispatch_begin)    ROB
+  //   [dispatch_begin, decode_begin) DISPATCH
+  //   [decode_begin, ifetch_begin)   DIB_HIT and DECODE, told apart by the decoded bit
+  //   [ifetch_begin, input_begin)    IFETCH
+  //   [input_begin, input_end)       input queue
+  std::vector<ooo_model_instr> ring;
+  uint64_t ring_mask;
+  uint64_t rob_begin = 0, dispatch_begin = 0, decode_begin = 0, ifetch_begin = 0, input_begin = 0, input_end = 0;
+  uint64_t schedule_cursor = 0; // first instruction that is not scheduled
+  uint64_t dib_cursor = 0;      // first instruction that was not looked up in the DIB
+  uint64_t fetch_cursor = 0;    // for all instructions before this one, the fetch has been issued or completed
+  std::size_t dib_hit_count = 0, decode_count = 0;
+
+  ooo_model_instr& instr_at(uint64_t s) { return ring[s & ring_mask]; }
+  uint32_t ring_slot(const ooo_model_instr& x) const { return static_cast<uint32_t>(&x - ring.data()); }
+  std::size_t rob_size() const { return dispatch_begin - rob_begin; }
+  unsigned block_shift;
+  uint64_t block_of(champsim::address a) const { return a.to<uint64_t>() >> block_shift; }
+
+  long num_unexecuted = 0;                             // number of instructions that are scheduled but not executed
+  champsim::ring_bitmap ready_instrs, finished_instrs; // can execute; executed and all memory operations finished
+
+  std::vector<std::optional<LSQ_ENTRY>> LQ;
+  champsim::contiguous_deque<LSQ_ENTRY> SQ;
+  std::size_t lq_occupancy = 0; // number of occupied LQ entries
+  bool lq_may_issue = false;
+  uint32_t find_rob_slot(uint64_t id) const;
 
   RegisterAllocator reg_allocator{REGISTER_FILE_SIZE};
 
   // branch
-  champsim::chrono::clock::time_point fetch_resume_time{};
-
-  const long IN_QUEUE_SIZE;
-  champsim::contiguous_deque<ooo_model_instr> input_queue;
+  time_point fetch_resume_time{};
 
   CacheBus L1I_bus, L1D_bus;
   champsim::modules::cache_module* l1i;
+
+  // sleep
+  bool may_sleep = false;
+  uint64_t rejected_fetches = 0, rejected_loads = 0, rejected_stores = 0;
+  void add_sleep_counters(long n) final;
+  void compute_wake_time();
+  std::string shadow_name() const final { return "CPU " + std::to_string(cpu); }
+
+  // branch prediction
+  bool predict_branches_only = false; // the predictors are called only for branches
+  struct branch_guess {
+    champsim::address target{};
+    bool taken = false;
+  };
+  branch_guess query_predictors(const ooo_model_instr& x);
+  void train_predictors(const ooo_model_instr& x);
 
   void initialize() final;
   long operate() final;
@@ -161,6 +222,15 @@ public:
 
   void push_instruction(ooo_model_instr instr) final;
   std::size_t instructions_requested() final;
+  bool fill_from_trace(champsim::tracereader& trace) final
+  {
+    if (static_cast<long>(input_end - input_begin) < IN_QUEUE_SIZE) {
+      const auto old_end = input_end;
+      input_end = trace.fill(ring.data(), ring_mask, input_end, input_begin + static_cast<uint64_t>(IN_QUEUE_SIZE));
+      if (input_end != old_end) wake_time = {};
+    }
+    return trace.eof();
+  }
   void initialize_instruction();
   long check_dib();
   long fetch_instruction();
@@ -177,14 +247,13 @@ public:
   bool do_init_instruction(ooo_model_instr& instr);
   bool do_predict_branch(ooo_model_instr& instr);
   void do_check_dib(ooo_model_instr& instr);
-  bool do_fetch_instruction(champsim::contiguous_deque<ooo_model_instr>::iterator begin, champsim::contiguous_deque<ooo_model_instr>::iterator end);
-  void do_dib_update(const ooo_model_instr& instr);
+  bool do_fetch_instruction(uint64_t begin, uint64_t end);
   void do_scheduling(ooo_model_instr& instr);
   void do_execution(ooo_model_instr& instr);
   void do_memory_scheduling(ooo_model_instr& instr);
   void do_complete_execution(ooo_model_instr& instr);
-  void do_sq_forward_to_lq(LSQ_ENTRY& sq_entry, LSQ_ENTRY& lq_entry);
 
+  void finish_mem_op(uint32_t slot);
   void do_finish_store(const LSQ_ENTRY& sq_entry);
   bool do_complete_store(const LSQ_ENTRY& sq_entry);
   bool execute_load(const LSQ_ENTRY& lq_entry);
@@ -216,48 +285,7 @@ public:
 
   virtual ~O3_CPU() noexcept = default;
 
-  explicit O3_CPU(champsim::modules::ModuleBuilder builder)
-      : core_module(builder.get_parameter<champsim::chrono::picoseconds>("clock_period")), cpu(builder.get_parameter<uint8_t>("cpu")),
-        DIB(builder.get_parameter<uint32_t>("dib_set"), builder.get_parameter<uint32_t>("dib_way"),
-            {champsim::data::bits{champsim::lg2(builder.get_parameter<std::size_t>("dib_window"))}},
-            {champsim::data::bits{champsim::lg2(builder.get_parameter<std::size_t>("dib_window"))}}),
-        LQ(builder.get_parameter<uint32_t>("lq_size")), IFETCH_BUFFER_SIZE(builder.get_parameter<uint32_t>("ifetch_buffer_size")),
-        DISPATCH_BUFFER_SIZE(builder.get_parameter<uint32_t>("dispatch_buffer_size")),
-        DECODE_BUFFER_SIZE(builder.get_parameter<uint32_t>("decode_buffer_size")), REGISTER_FILE_SIZE(builder.get_parameter<uint32_t>("register_file_size")),
-        ROB_SIZE(builder.get_parameter<uint32_t>("rob_size")), SQ_SIZE(builder.get_parameter<uint32_t>("sq_size")),
-        DIB_HIT_BUFFER_SIZE(builder.get_parameter<uint32_t>("dib_hit_buffer_size")),
-        FETCH_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("fetch_width")),
-        DECODE_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("decode_width")),
-        DISPATCH_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("dispatch_width")),
-        SCHEDULER_SIZE(builder.get_parameter<champsim::bandwidth::maximum_type>("schedule_width")),
-        EXEC_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("execute_width")),
-        DIB_INORDER_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("dib_inorder_width")),
-        LQ_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("lq_width")),
-        SQ_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("sq_width")),
-        RETIRE_WIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("retire_width")),
-        BRANCH_MISPREDICT_PENALTY(builder.get_parameter<unsigned>("mispredict_penalty") * builder.get_parameter<champsim::chrono::picoseconds>("clock_period")),
-        DISPATCH_LATENCY(builder.get_parameter<unsigned>("dispatch_latency") * builder.get_parameter<champsim::chrono::picoseconds>("clock_period")),
-        DECODE_LATENCY(builder.get_parameter<unsigned>("decode_latency") * builder.get_parameter<champsim::chrono::picoseconds>("clock_period")),
-        SCHEDULING_LATENCY(builder.get_parameter<unsigned>("schedule_latency") * builder.get_parameter<champsim::chrono::picoseconds>("clock_period")),
-        EXEC_LATENCY(builder.get_parameter<unsigned>("execute_latency") * builder.get_parameter<champsim::chrono::picoseconds>("clock_period")),
-        DIB_HIT_LATENCY(builder.get_parameter<unsigned>("dib_hit_latency") * builder.get_parameter<champsim::chrono::picoseconds>("clock_period")),
-        L1I_BANDWIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("l1i_bandwidth")),
-        L1D_BANDWIDTH(builder.get_parameter<champsim::bandwidth::maximum_type>("l1d_bandwidth")),
-        IN_QUEUE_SIZE(2 * champsim::to_underlying(builder.get_parameter<champsim::bandwidth::maximum_type>("fetch_width"))),
-        L1I_bus(builder.get_parameter<uint8_t>("cpu"), builder.get_parameter<champsim::modules::channel_module*>("fetch_queues")),
-        L1D_bus(builder.get_parameter<uint8_t>("cpu"), builder.get_parameter<champsim::modules::channel_module*>("data_queues")),
-        l1i(builder.get_parameter<champsim::modules::cache_module*>("l1i"))
-  {
-    ROB.reserve(ROB_SIZE);
-    // Construct branch predictor submodules
-    for (const auto& sub : builder.get_submodules("branch_predictor"))
-      branch_module_pimpl.push_back(champsim::modules::branch_predictor::create_instance(sub, static_cast<champsim::modules::core_module*>(this)));
-    predict_branches_only = std::all_of(branch_module_pimpl.begin(), branch_module_pimpl.end(), [](const auto* bp) { return bp->predicts_branches_only(); });
-
-    // Construct BTB submodules
-    for (const auto& sub : builder.get_submodules("btb"))
-      btb_module_pimpl.push_back(champsim::modules::btb::create_instance(sub, static_cast<champsim::modules::core_module*>(this)));
-  }
+  explicit O3_CPU(champsim::modules::ModuleBuilder builder);
 };
 
 #ifdef SET_ASIDE_CHAMPSIM_MODULE
