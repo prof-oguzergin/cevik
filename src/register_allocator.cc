@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #include "register_allocator.h"
 
 #include <cassert>
@@ -9,6 +10,7 @@ RegisterAllocator::RegisterAllocator(size_t num_physical_registers)
     free_registers.push(static_cast<PHYSICAL_REGISTER_ID>(i));
   }
   physical_register_file = std::vector<physical_register>(num_physical_registers, {0, 0, false, false});
+  waiters.resize(num_physical_registers);
   frontend_RAT.fill(-1); // default value for no mapping
   backend_RAT.fill(-1);
 }

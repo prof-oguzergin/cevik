@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef PTW_H
 #define PTW_H
@@ -26,6 +27,7 @@
 #include "address.h"
 #include "bandwidth.h"
 #include "channel.h"
+#include "deque_replacements.h"
 #include "msl/lru_table.h"
 #include "operable.h"
 #include "waitable.h"
@@ -53,8 +55,8 @@ class PageTableWalker : public champsim::modules::page_table_walker_module
     champsim::address v_address{};
     champsim::waitable<champsim::address> data{};
 
-    std::vector<uint64_t> instr_depend_on_me{};
-    std::vector<std::deque<response_type>*> to_return{};
+    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
+    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
 
     uint32_t pf_metadata = 0;
     uint32_t cpu = std::numeric_limits<uint32_t>::max();
@@ -65,9 +67,9 @@ class PageTableWalker : public champsim::modules::page_table_walker_module
     mshr_type(const request_type& req, std::size_t level);
   };
 
-  std::deque<mshr_type> MSHR;
-  std::deque<mshr_type> finished;
-  std::deque<mshr_type> completed;
+  champsim::contiguous_deque<mshr_type> MSHR;
+  champsim::contiguous_deque<mshr_type> finished;
+  champsim::contiguous_deque<mshr_type> completed;
 
   std::vector<channel_type*> upper_levels;
   channel_type* lower_level;

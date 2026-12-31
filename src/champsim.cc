@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #include "champsim.h"
 
@@ -36,28 +37,65 @@ std::chrono::seconds elapsed_time() { return std::chrono::duration_cast<std::chr
 
 namespace champsim
 {
-long do_cycle(std::vector<std::reference_wrapper<champsim::operable>> operables, std::vector<std::reference_wrapper<champsim::modules::core_module>>& cores,
-              std::vector<tracereader>& traces, std::vector<std::size_t> trace_index, champsim::chrono::clock& global_clock)
+namespace
 {
-  std::sort(std::begin(operables), std::end(operables),
-            [](const champsim::operable& lhs, const champsim::operable& rhs) { return lhs.current_time < rhs.current_time; });
+struct core_entry {
+  champsim::modules::core_module* core;
+  O3_CPU* o3; // set for the default core, which is then called directly
+  tracereader* trace;
+  std::size_t index;
+  bool fill_from_trace() const { return o3 != nullptr ? o3->fill_from_trace(*trace) : core->fill_from_trace(*trace); }
+  uint64_t sim_instr() const { return o3 != nullptr ? o3->sim_instr() : core->sim_instr(); }
+};
+
+long do_cycle(const std::vector<operable*>& units, std::vector<operable*>& sorted_units, const champsim::chrono::clock& global_clock)
+{
+  auto earlier = [](const operable* lhs, const operable* rhs) { return lhs->current_time < rhs->current_time; };
+  // Up to 16 items, std::sort is an insertion sort, which is stable and leaves a sorted array unchanged
+  const bool needs_sort = std::size(units) > 16 || !std::is_sorted(std::begin(units), std::end(units), earlier);
+  if (needs_sort) {
+    sorted_units = units;
+    std::sort(std::begin(sorted_units), std::end(sorted_units), earlier);
+  }
 
   // Operate
   long progress{0};
-  for (champsim::operable& op : operables) {
-    progress += op.operate_on(global_clock);
-  }
-
-  // Read from trace
-  for (champsim::modules::core_module& cpu : cores) {
-    auto& trace = traces.at(trace_index.at(cpu.get_cpu_num()));
-    for (auto pkt_count = cpu.instructions_requested(); !trace.eof() && pkt_count > 0; --pkt_count) {
-      cpu.push_instruction(trace());
-    }
-  }
-
+  for (auto* op : (needs_sort ? sorted_units : units))
+    progress += op->operate_on(global_clock);
   return progress;
 }
+
+// If all units sleep, skips up to n cycles of the main loop in one step. No unit runs in the skipped cycles, so the order of the units does not
+// matter. Returns the number of skipped cycles. trailing_idle is the number of cycles at their end that made no progress.
+long skip_idle_cycles(const std::vector<operable*>& units, champsim::chrono::clock& clock, champsim::chrono::clock::duration time_quantum, long n,
+                      long& trailing_idle)
+{
+  const auto now = clock.now();
+  for (const auto* op : units) {
+    if (op->wake_time <= op->current_time + op->clock_period || op->sleep_needs_hook)
+      return 0;
+    // clock ticks of the unit without work
+    const auto idle_steps = (op->wake_time - op->current_time - champsim::chrono::clock::duration{1}) / op->clock_period;
+    n = std::min(n, static_cast<long>((op->current_time + idle_steps * op->clock_period - now) / time_quantum));
+  }
+  if (n <= 0)
+    return 0;
+  const auto target = now + n * time_quantum;
+  trailing_idle = n;
+  for (auto* op : units) {
+    if (op->current_time >= target)
+      continue;
+    const auto steps = (target - op->current_time + op->clock_period - champsim::chrono::clock::duration{1}) / op->clock_period;
+    if (op->has_sleep_counters)
+      op->add_sleep_counters(steps);
+    if (op->sleep_is_progress) // the cycle of its last tick counts as progress
+      trailing_idle = std::min(trailing_idle, n - 1 - static_cast<long>((op->current_time + (steps - 1) * op->clock_period - now) / time_quantum));
+    op->current_time += steps * op->clock_period;
+  }
+  clock.tick(n * time_quantum);
+  return n;
+}
+} // namespace
 
 phase_stats do_phase(const phase_info& phase, modules::environment_module& env, std::vector<tracereader>& traces, champsim::chrono::clock& global_clock)
 {
@@ -70,6 +108,7 @@ phase_stats do_phase(const phase_info& phase, modules::environment_module& env, 
   // Initialize phase
   for (champsim::operable& op : operables) {
     op.warmup = is_warmup;
+    op.wake_time = {};
     op.begin_phase();
   }
 
@@ -85,14 +124,26 @@ phase_stats do_phase(const phase_info& phase, modules::environment_module& env, 
   std::vector<double> livelock_threshold{0.01, 0.02, 0.05};
   std::vector<uint64_t> livelock_instr(std::size(cores), 0);
 
+  std::vector<operable*> units, sorted_units;
+  for (operable& op : operables)
+    units.push_back(&op);
+  std::vector<core_entry> core_entries;
+  for (modules::core_module& cpu : cores)
+    core_entries.push_back({&cpu, dynamic_cast<O3_CPU*>(&cpu), &traces.at(trace_index.at(cpu.get_cpu_num())), cpu.get_cpu_num()});
+
   // Perform phase
-  int stalled_cycle{0};
+  long stalled_cycle{0};
   std::vector<bool> phase_complete(std::size(cores), false);
+  std::vector<bool> next_phase_complete;
   while (!std::accumulate(std::begin(phase_complete), std::end(phase_complete), true, std::logical_and{})) {
-    auto next_phase_complete = phase_complete;
     global_clock.tick(time_quantum);
 
-    auto progress = do_cycle(operables, cores, traces, trace_index, global_clock);
+    auto progress = do_cycle(units, sorted_units, global_clock);
+
+    // Read from trace
+    bool phase_may_end = false; // has anything happened that can end the phase
+    for (const auto& c : core_entries)
+      phase_may_end |= c.fill_from_trace();
 
     if (progress == 0) {
       ++stalled_cycle;
@@ -129,6 +180,19 @@ phase_stats do_phase(const phase_info& phase, modules::environment_module& env, 
       std::for_each(std::begin(operables), std::end(operables), [](champsim::operable& c) { c.print_deadlock(); });
       exit(-1); // abort fails to flush which can truncate deadlock printouts, so use exit with -1 to indicate failure
     }
+
+    for (const auto& c : core_entries)
+      phase_may_end |= !phase_complete[c.index] && c.sim_instr() >= length;
+    if (!phase_may_end) {
+      const auto limit = std::min(static_cast<long>(livelock_period - livelock_timer), DEADLOCK_CYCLE - stalled_cycle) - 1;
+      long trailing_idle = 0;
+      if (const auto n = (operable::shadow_mode || !CHAMPSIM_SLEEP) ? 0 : skip_idle_cycles(units, global_clock, time_quantum, limit, trailing_idle); n > 0) {
+        stalled_cycle = trailing_idle == n ? stalled_cycle + n : trailing_idle;
+        livelock_timer += static_cast<uint64_t>(n);
+      }
+      continue;
+    }
+    next_phase_complete = phase_complete;
 
     // If any trace reaches EOF, terminate all phases
     if (std::any_of(std::begin(traces), std::end(traces), [](const auto& tr) { return tr.eof(); })) {

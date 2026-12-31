@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #include "channel.h"
 
@@ -44,8 +45,7 @@ bool champsim::channel::do_add_queue(R& queue, std::size_t queue_size, const typ
   }
 
   // Insert the packet ahead of the translation misses
-  auto fwd_pkt = packet;
-  queue.push_back(fwd_pkt);
+  queue.push_back(packet);
 
   return true;
 }
@@ -99,8 +99,7 @@ bool champsim::channel::add_pq(const request_type& packet)
 
   sim_stats.PQ_ACCESS++;
 
-  auto fwd_pkt = packet;
-  auto result = do_add_queue(PQ, PQ_SIZE, fwd_pkt);
+  auto result = do_add_queue(PQ, PQ_SIZE, packet);
   if (result) {
     sim_stats.PQ_TO_CACHE++;
   } else {

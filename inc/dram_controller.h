@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef DRAM_H
 #define DRAM_H
@@ -30,6 +31,7 @@
 #include "address.h"
 #include "channel.h"
 #include "chrono.h"
+#include "deque_replacements.h"
 #include "dram_stats.h"
 #include "extent_set.h"
 #include "operable.h"
@@ -109,8 +111,10 @@ struct DRAM_CHANNEL final : public champsim::operable {
     champsim::address data{};
     champsim::chrono::clock::time_point ready_time = champsim::chrono::clock::time_point::max();
 
-    std::vector<uint64_t> instr_depend_on_me{};
-    std::vector<std::deque<response_type>*> to_return{};
+    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
+    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
+
+    std::size_t bank_index = 0; // bank_request_index() of the address
 
     explicit request_type(const champsim::request& req);
   };
@@ -148,6 +152,9 @@ struct DRAM_CHANNEL final : public champsim::operable {
   std::size_t bankgroup_request_index(champsim::address addr) const;
 
   bool write_mode = false;
+  // What has to be looked at again: new requests have arrived, the occupancy has changed, the candidates have changed, a refresh is in progress
+  bool has_new_requests = false, recount_queues = true, rescan_queue = true, refresh_pending = false;
+  std::size_t wq_count = 0, rq_count = 0;
   champsim::chrono::clock::time_point dbus_cycle_available{};
 
   std::size_t refresh_row = 0;

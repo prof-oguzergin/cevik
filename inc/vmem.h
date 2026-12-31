@@ -13,15 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef VMEM_H
 #define VMEM_H
 
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <optional>
 #include <random>
+#include <vector>
 
 #include "address.h"
 #include "champsim.h"
@@ -46,7 +47,9 @@ public:
   const pte_entry pte_page_size; // Size of a PTE page
 
 private:
-  std::deque<champsim::page_number> ppage_free_list;
+  std::vector<uint32_t> ppage_free_list; // page numbers relative to first_ppage
+  std::size_t ppages_used = 0;           // number of pages handed out
+  champsim::page_number first_ppage{};
   champsim::page_number active_pte_page{};
   champsim::address_slice<champsim::dynamic_extent> next_pte_page;
 

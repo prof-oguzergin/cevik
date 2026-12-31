@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef CACHE_H
 #define CACHE_H
@@ -41,6 +42,7 @@
 #include "champsim.h"
 #include "channel.h"
 #include "chrono.h"
+#include "deque_replacements.h"
 #include "modules.h"
 #include "operable.h"
 #include "util/to_underlying.h" // for to_underlying
@@ -76,10 +78,10 @@ class CACHE : public champsim::modules::cache_module
 
     champsim::chrono::clock::time_point event_cycle = champsim::chrono::clock::time_point::max();
 
-    std::vector<uint64_t> instr_depend_on_me{};
-    std::vector<std::deque<response_type>*> to_return{};
+    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
+    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
 
-    explicit tag_lookup_type(request_type req) : tag_lookup_type(req, false, false) {}
+    explicit tag_lookup_type(const request_type& req) : tag_lookup_type(req, false, false) {}
     tag_lookup_type(const request_type& req, bool local_pref, bool skip);
   };
 
@@ -104,11 +106,11 @@ public:
 
     champsim::chrono::clock::time_point time_enqueued;
 
-    std::vector<uint64_t> instr_depend_on_me{};
-    std::vector<std::deque<response_type>*> to_return{};
+    champsim::small_vector<uint64_t, 6> instr_depend_on_me{};
+    champsim::small_vector<champsim::contiguous_deque<response_type>*, 2> to_return{};
 
     fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued);
-    static fill_type merge(fill_type predecessor, fill_type successor);
+    static fill_type merge(const fill_type& predecessor, const fill_type& successor);
   };
 
 private:
@@ -125,7 +127,7 @@ public:
   using BLOCK = champsim::cache_block;
 
 private:
-  static BLOCK fill_block(fill_type fill, uint32_t metadata);
+  static BLOCK fill_block(const fill_type& fill, uint32_t metadata);
   using set_type = std::vector<BLOCK>;
 
   std::pair<set_type::iterator, set_type::iterator> get_set_span(champsim::address address);
@@ -142,11 +144,11 @@ private:
   champsim::address module_address(const T& element) const;
 
   auto matches_address(champsim::address address) const;
-  std::pair<fill_type, request_type> mshr_and_forward_packet(const tag_lookup_type& handle_pkt);
+  request_type forward_packet(const tag_lookup_type& handle_pkt) const;
 
-  std::deque<tag_lookup_type> internal_PQ{};
-  std::deque<tag_lookup_type> inflight_tag_check{};
-  std::deque<tag_lookup_type> translation_stash{};
+  champsim::contiguous_deque<tag_lookup_type> internal_PQ{};
+  champsim::contiguous_deque<tag_lookup_type> inflight_tag_check{};
+  champsim::contiguous_deque<tag_lookup_type> translation_stash{};
 
   std::vector<champsim::modules::prefetcher*> pref_module_pimpl;
   std::vector<champsim::modules::replacement*> repl_module_pimpl;
@@ -174,8 +176,8 @@ public:
 
   stats_type sim_stats, roi_stats;
 
-  std::deque<fill_type> MSHR;
-  std::deque<fill_type> inflight_fills;
+  champsim::contiguous_deque<fill_type> MSHR;
+  champsim::contiguous_deque<fill_type> inflight_fills;
 
   long operate() final;
   void initialize() final;

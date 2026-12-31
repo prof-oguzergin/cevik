@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef MODULES_H
 #define MODULES_H
@@ -36,6 +37,7 @@
 #include "cache_stats.h"
 #include "champsim.h"
 #include "core_stats.h"
+#include "deque_replacements.h"
 #include "dram_stats.h"
 #include "instruction.h"
 #include "operable.h"
@@ -53,6 +55,11 @@
  * (prefetcher, replacement, branch_predictor, btb), the ModuleBuilder for
  * construction, and the register_module template for registration.
  */
+namespace champsim
+{
+class tracereader;
+}
+
 namespace champsim::modules
 {
 
@@ -552,6 +559,7 @@ struct core_module : public module_base<core_module, environment_module>, public
   /** \cond INTERNAL */
   virtual void push_instruction(ooo_model_instr instr) = 0;
   virtual std::size_t instructions_requested() = 0;
+  virtual bool fill_from_trace(champsim::tracereader& trace);
   core_module(champsim::chrono::picoseconds clock_period_) : operable(clock_period_) {}
   virtual ~core_module() = default;
   virtual void quiet(bool enable) = 0;
@@ -708,10 +716,10 @@ struct channel_module : public module_base<channel_module, environment_module> {
   virtual std::size_t pq_size() const = 0;
 
   // Queue accessors for upper-level iteration
-  virtual std::deque<request_type>& get_rq() = 0;
-  virtual std::deque<request_type>& get_wq() = 0;
-  virtual std::deque<request_type>& get_pq() = 0;
-  virtual std::deque<response_type>& get_returned() = 0;
+  virtual champsim::contiguous_deque<request_type>& get_rq() = 0;
+  virtual champsim::contiguous_deque<request_type>& get_wq() = 0;
+  virtual champsim::contiguous_deque<request_type>& get_pq() = 0;
+  virtual champsim::contiguous_deque<response_type>& get_returned() = 0;
 
   // Stats accessors
   virtual stats_type& get_sim_stats() = 0;
@@ -937,6 +945,10 @@ struct branch_predictor : public module_base<branch_predictor, core_module> {
    * \return True if the branch is predicted taken, false otherwise.
    */
   virtual bool predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type) = 0;
+
+  // Return true if predict_branch() changes no state for instructions that are not branches. The core then calls it only for branches. The default
+  // keeps it called for every instruction.
+  virtual bool predicts_branches_only() const { return false; }
 };
 
 /**

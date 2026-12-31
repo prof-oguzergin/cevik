@@ -1,3 +1,4 @@
+// Modified for Cevik. See CEVIK.md.
 #ifndef EVENT_COUNTER_H
 #define EVENT_COUNTER_H
 
@@ -19,6 +20,7 @@ public:
 private:
   std::vector<key_type> keys{};
   std::vector<value_type> values{};
+  std::size_t last_index = 0;
 
   auto get_iter(key_type key)
   {
@@ -53,9 +55,17 @@ public:
 
   void increment(key_type key)
   {
-    allocate(key);
+    if (last_index < std::size(keys) && keys[last_index] == key) {
+      ++values[last_index];
+      return;
+    }
     auto [key_iter, value_iter] = get_iter(key);
+    if (key_iter == std::end(keys) || *key_iter != key) {
+      allocate(key);
+      value_iter = get_iter(key).second;
+    }
     (*value_iter)++;
+    last_index = static_cast<std::size_t>(std::distance(std::begin(values), value_iter));
   }
 
   void set(key_type key, value_type val)

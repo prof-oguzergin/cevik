@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #include "dram_controller.h"
 
@@ -111,9 +112,13 @@ long MEMORY_CONTROLLER::operate()
 
 long DRAM_CHANNEL::operate()
 {
+  if (!has_new_requests && !recount_queues && wq_count == 0 && rq_count == 0 && !write_mode && !refresh_pending && current_time < last_refresh + tREF)
+    return 0;
+
   long progress{0};
 
   if (warmup) {
+    recount_queues = rescan_queue = true;
     for (auto& entry : RQ) {
       if (entry.has_value()) {
         response_type response{entry->address, entry->v_address, entry->data, entry->pf_metadata, entry->instr_depend_on_me};
@@ -134,13 +139,20 @@ long DRAM_CHANNEL::operate()
     }
   }
 
-  check_write_collision();
-  check_read_collision();
+  if (has_new_requests) {
+    check_write_collision();
+    check_read_collision();
+    has_new_requests = false;
+    recount_queues = rescan_queue = true;
+  }
   progress += finish_dbus_request();
   swap_write_mode();
   progress += schedule_refresh();
   progress += populate_dbus();
-  progress += service_packet(schedule_packet());
+  if (rescan_queue && (write_mode ? wq_count : rq_count) > 0) {
+    rescan_queue = false;
+    progress += service_packet(schedule_packet());
+  }
 
   return progress;
 }
@@ -157,6 +169,7 @@ long DRAM_CHANNEL::finish_dbus_request()
     }
 
     active_request->valid = false;
+    recount_queues = rescan_queue = true;
 
     active_request->pkt->reset();
     active_request = std::end(bank_request);
@@ -182,6 +195,9 @@ long DRAM_CHANNEL::schedule_refresh()
   }
 
   // go through each bank, and handle refreshes
+  if (!schedule_refresh && !refresh_pending)
+    return progress;
+  refresh_pending = false;
   for (auto& b_req : bank_request) {
     // refresh is now needed for this bank
     if (schedule_refresh) {
@@ -196,12 +212,14 @@ long DRAM_CHANNEL::schedule_refresh()
     // refresh is done for this bank
     else if (b_req.under_refresh && b_req.ready_time <= current_time) {
       b_req.under_refresh = false;
+      rescan_queue = true;
       b_req.open_row.reset();
       progress++;
     }
 
     if (b_req.under_refresh)
       progress++;
+    refresh_pending |= b_req.under_refresh || b_req.need_refresh;
   }
   return (progress);
 }
@@ -214,8 +232,12 @@ void DRAM_CHANNEL::swap_write_mode()
   // const std::size_t MIN_DRAM_WRITES_PER_SWITCH = ((std::size(WQ) * 1) >> 2); // 1/4
 
   // Check queue occupancy
-  auto wq_occu = static_cast<std::size_t>(std::count_if(std::begin(WQ), std::end(WQ), [](const auto& x) { return x.has_value(); }));
-  auto rq_occu = static_cast<std::size_t>(std::count_if(std::begin(RQ), std::end(RQ), [](const auto& x) { return x.has_value(); }));
+  if (recount_queues) {
+    wq_count = static_cast<std::size_t>(std::count_if(std::begin(WQ), std::end(WQ), [](const auto& x) { return x.has_value(); }));
+    rq_count = static_cast<std::size_t>(std::count_if(std::begin(RQ), std::end(RQ), [](const auto& x) { return x.has_value(); }));
+    recount_queues = false;
+  }
+  const auto wq_occu = wq_count, rq_occu = rq_count;
 
   // Change modes if the queues are unbalanced
   if ((!write_mode && (wq_occu >= DRAM_WRITE_HIGH_WM || (rq_occu == 0 && wq_occu > 0)))
@@ -245,6 +267,7 @@ void DRAM_CHANNEL::swap_write_mode()
 
     // Invert the mode
     write_mode = !write_mode;
+    rescan_queue = true;
   }
 }
 
@@ -330,8 +353,8 @@ DRAM_CHANNEL::queue_type::iterator DRAM_CHANNEL::schedule_packet()
       return false;
     }
 
-    auto lop_idx = this->bank_request_index(lhs.value().address);
-    auto rop_idx = this->bank_request_index(rhs.value().address);
+    auto lop_idx = lhs.value().bank_index;
+    auto rop_idx = rhs.value().bank_index;
     auto rready = !this->bank_request[rop_idx].valid;
     auto lready = !this->bank_request[lop_idx].valid;
     return (rready == lready) ? lhs.value().ready_time <= rhs.value().ready_time : lready;
@@ -350,7 +373,7 @@ long DRAM_CHANNEL::service_packet(DRAM_CHANNEL::queue_type::iterator pkt)
   long progress{0};
   if (pkt->has_value() && pkt->value().ready_time <= current_time) {
     auto op_row = address_mapping.get_row(pkt->value().address);
-    auto op_idx = bank_request_index(pkt->value().address);
+    auto op_idx = pkt->value().bank_index;
 
     if (!bank_request[op_idx].valid && !bank_request[op_idx].under_refresh) {
       bool row_buffer_hit = (bank_request[op_idx].open_row.has_value() && *(bank_request[op_idx].open_row) == op_row);
@@ -362,6 +385,7 @@ long DRAM_CHANNEL::service_packet(DRAM_CHANNEL::queue_type::iterator pkt)
                               pkt};
       pkt->value().scheduled = true;
       pkt->value().ready_time = champsim::chrono::clock::time_point::max();
+      rescan_queue = true;
 
       ++progress;
     }
@@ -430,7 +454,7 @@ void DRAM_CHANNEL::check_write_collision()
 {
   for (auto wq_it = std::begin(WQ); wq_it != std::end(WQ); ++wq_it) {
     if (wq_it->has_value() && !wq_it->value().forward_checked) {
-      auto checker = [addr_map = address_mapping, check_val = wq_it->value().address](const auto& pkt) {
+      auto checker = [&addr_map = address_mapping, check_val = wq_it->value().address](const auto& pkt) {
         return pkt.has_value() && addr_map.is_collision(pkt.value().address, check_val);
       };
 
@@ -452,7 +476,7 @@ void DRAM_CHANNEL::check_read_collision()
 {
   for (auto rq_it = std::begin(RQ); rq_it != std::end(RQ); ++rq_it) {
     if (rq_it->has_value() && !rq_it->value().forward_checked) {
-      auto checker = [addr_map = address_mapping, check_val = rq_it->value().address](const auto& x) {
+      auto checker = [&addr_map = address_mapping, check_val = rq_it->value().address](const auto& x) {
         return x.has_value() && addr_map.is_collision(x.value().address, check_val);
       };
       // write forward
@@ -529,6 +553,8 @@ bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::modules::ch
     rq_it->value().forward_checked = false;
     rq_it->value().scheduled = false;
     rq_it->value().ready_time = current_time;
+    rq_it->value().bank_index = channel.bank_request_index(packet.address);
+    channel.has_new_requests = true;
     if (packet.response_requested)
       rq_it->value().to_return = {&ul->get_returned()};
 
@@ -549,6 +575,8 @@ bool MEMORY_CONTROLLER::add_wq(const request_type& packet)
     wq_it->value().forward_checked = false;
     wq_it->value().scheduled = false;
     wq_it->value().ready_time = current_time;
+    wq_it->value().bank_index = channel.bank_request_index(packet.address);
+    channel.has_new_requests = true;
 
     return true;
   }

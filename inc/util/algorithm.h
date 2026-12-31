@@ -18,12 +18,26 @@
 #define UTIL_ALGORITHM_H
 
 #include <algorithm>
+#include <utility>
 
 #include "bandwidth.h"
 #include "util/span.h"
 
 namespace champsim
 {
+// Like std::stable_partition, but without temporary memory, for ranges of a few elements. The predicate sees each element once, in order.
+template <typename It, typename F>
+It partition_in_place(It begin, It end, F&& is_first)
+{
+  for (auto it = begin; it != end; ++it)
+    if (is_first(std::as_const(*it))) {
+      if (it != begin)
+        std::rotate(begin, it, std::next(it));
+      ++begin;
+    }
+  return begin;
+}
+
 template <typename InputIt, typename OutputIt, typename F>
 auto extract_if(InputIt begin, InputIt end, OutputIt d_begin, F func)
 {

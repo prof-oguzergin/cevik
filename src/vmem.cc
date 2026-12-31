@@ -13,10 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #include "vmem.h"
 
+#include <algorithm>
 #include <cassert>
+#include <limits>
+#include <numeric>
 #include <fmt/core.h>
 
 #include "champsim.h"
@@ -52,14 +56,13 @@ VirtualMemory::VirtualMemory(champsim::modules::ModuleBuilder builder)
 void VirtualMemory::populate_pages()
 {
   assert(dram->size() > 1_MiB);
-  ppage_free_list.resize(((dram->size() - 1_MiB) / PAGE_SIZE).count());
+  ppage_free_list.resize(static_cast<std::size_t>(((dram->size() - 1_MiB) / PAGE_SIZE).count()));
+  assert(ppage_free_list.size() <= std::numeric_limits<uint32_t>::max());
+  ppages_used = 0;
   assert(ppage_free_list.size() != 0);
-  champsim::page_number base_address =
+  first_ppage =
       champsim::page_number{champsim::lowest_address_for_size(std::max<champsim::data::mebibytes>(champsim::data::bytes{PAGE_SIZE}, 1_MiB))};
-  for (auto it = ppage_free_list.begin(); it != ppage_free_list.end(); it++) {
-    *it = base_address;
-    base_address++;
-  }
+  std::iota(ppage_free_list.begin(), ppage_free_list.end(), uint32_t{0});
 }
 
 void VirtualMemory::shuffle_pages()
@@ -84,12 +87,12 @@ uint64_t VirtualMemory::get_offset(champsim::page_number vaddr, std::size_t leve
 champsim::page_number VirtualMemory::ppage_front() const
 {
   assert(available_ppages() > 0);
-  return ppage_free_list.front();
+  return first_ppage + ppage_free_list[ppages_used];
 }
 
 void VirtualMemory::ppage_pop()
 {
-  ppage_free_list.pop_front();
+  ++ppages_used;
   if (available_ppages() == 0) {
     fmt::print("[VMEM] WARNING: Out of physical memory, freeing ppages\n");
     populate_pages();
@@ -97,7 +100,7 @@ void VirtualMemory::ppage_pop()
   }
 }
 
-std::size_t VirtualMemory::available_ppages() const { return (ppage_free_list.size()); }
+std::size_t VirtualMemory::available_ppages() const { return ppage_free_list.size() - ppages_used; }
 
 std::pair<champsim::page_number, champsim::chrono::clock::duration> VirtualMemory::va_to_pa(uint32_t cpu_num, champsim::page_number vaddr)
 {

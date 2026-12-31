@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #include "ptw.h"
 
@@ -76,10 +77,10 @@ PageTableWalker::mshr_type::mshr_type(const request_type& req, std::size_t level
 auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* ul) -> std::optional<mshr_type>
 {
   pscl_entry walk_init = {handle_pkt.v_address, CR3_addr, std::size(pscl)};
-  std::vector<std::optional<pscl_entry>> pscl_hits;
-  std::transform(std::begin(pscl), std::end(pscl), std::back_inserter(pscl_hits), [walk_init](auto& x) { return x.check_hit(walk_init); });
-  walk_init =
-      std::accumulate(std::begin(pscl_hits), std::end(pscl_hits), std::optional<pscl_entry>(walk_init), [](auto x, auto& y) { return y.value_or(*x); }).value();
+  const auto lookup = walk_init;
+  for (auto& x : pscl)
+    if (auto found = x.check_hit(lookup); found.has_value())
+      walk_init = *found;
 
   champsim::address_slice walk_offset{
       champsim::dynamic_extent{champsim::data::bits{LOG2_PAGE_SIZE}, champsim::data::bits{champsim::lg2(pte_entry::byte_multiple)}},
@@ -141,6 +142,12 @@ auto PageTableWalker::step_translation(const mshr_type& source) -> std::optional
 
 long PageTableWalker::operate()
 {
+  // fast exit if there is no work
+  if (lower_level->get_returned().empty() && (completed.empty() || !completed.front().data.is_ready_at(current_time))
+      && (finished.empty() || !finished.front().data.is_ready_at(current_time))
+      && std::all_of(std::begin(upper_levels), std::end(upper_levels), [](auto* ul) { return ul->get_rq().empty(); }))
+    return 0;
+
   long progress{0};
 
   auto is_ready = [time = current_time](const auto& pkt) {
@@ -202,7 +209,7 @@ long PageTableWalker::operate()
 
 void PageTableWalker::finish_packet(const response_type& packet)
 {
-  auto finish_step = [this](auto mshr_entry) {
+  auto finish_step = [this](const auto& mshr_entry) {
     auto [ppage, penalty] = this->vmem->get_pte_pa(mshr_entry.cpu, champsim::page_number{mshr_entry.v_address}, mshr_entry.translation_level);
 
     if constexpr (champsim::debug_print) {
@@ -214,7 +221,7 @@ void PageTableWalker::finish_packet(const response_type& packet)
     return champsim::waitable{ppage, this->current_time + penalty + (this->warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY)};
   };
 
-  auto finish_last_step = [this](auto mshr_entry) {
+  auto finish_last_step = [this](const auto& mshr_entry) {
     auto [ppage, penalty] = this->vmem->va_to_pa(mshr_entry.cpu, champsim::page_number{mshr_entry.v_address});
 
     if constexpr (champsim::debug_print) {
@@ -226,10 +233,10 @@ void PageTableWalker::finish_packet(const response_type& packet)
     return champsim::waitable{champsim::address{ppage}, this->current_time + penalty + (this->warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY)};
   };
 
-  auto matches_addr = [block = champsim::block_number{packet.address}](auto x) {
+  auto matches_addr = [block = champsim::block_number{packet.address}](const auto& x) {
     return champsim::block_number{x.address} == block;
   };
-  auto is_last_step = [](auto x) {
+  auto is_last_step = [](const auto& x) {
     return x.translation_level <= 0;
   };
   auto last_finished = std::partition(std::begin(MSHR), std::end(MSHR), matches_addr);

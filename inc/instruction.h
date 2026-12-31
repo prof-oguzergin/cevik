@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef INSTRUCTION_H
 #define INSTRUCTION_H
@@ -29,6 +30,7 @@
 #include "champsim.h"
 #include "chrono.h"
 #include "trace_instruction.h"
+#include "util/small_vector.h"
 
 // branch types
 enum branch_type {
@@ -119,14 +121,11 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   unsigned completed_mem_ops = 0;
   int num_reg_dependent = 0;
 
-  std::vector<PHYSICAL_REGISTER_ID> destination_registers = {}; // output registers
-  std::vector<PHYSICAL_REGISTER_ID> source_registers = {};      // input registers
+  champsim::bounded_array<PHYSICAL_REGISTER_ID, 4> destination_registers = {}; // output registers
+  champsim::bounded_array<PHYSICAL_REGISTER_ID, 4> source_registers = {};      // input registers
 
-  std::vector<champsim::address> destination_memory = {};
-  std::vector<champsim::address> source_memory = {};
-
-  // these are indices of instructions in the ROB that depend on me
-  std::vector<std::reference_wrapper<ooo_model_instr>> registers_instrs_depend_on_me;
+  champsim::bounded_array<champsim::address, 4> destination_memory = {};
+  champsim::bounded_array<champsim::address, 4> source_memory = {};
 
 private:
   template <typename T>
@@ -192,6 +191,7 @@ private:
   }
 
 public:
+  ooo_model_instr() = default;
   ooo_model_instr(uint8_t cpu, input_instr instr) : ooo_model_instr(instr, {cpu, cpu}) {}
   ooo_model_instr(uint8_t /*cpu*/, cloudsuite_instr instr) : ooo_model_instr(instr, {instr.asid[0], instr.asid[1]}) {}
 

@@ -13,10 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #include "modules.h"
 
 #include "cache.h"
+#include "tracereader.h"
 
 // Static member definitions
 bool champsim::modules::ModuleBuilder::global_dump_enabled_ = false;
@@ -24,6 +26,12 @@ std::string champsim::modules::ModuleBuilder::dump_log_;
 
 namespace champsim::modules
 {
+bool core_module::fill_from_trace(champsim::tracereader& trace)
+{
+  for (auto pkt_count = instructions_requested(); !trace.eof() && pkt_count > 0; --pkt_count)
+    push_instruction(trace());
+  return trace.eof();
+}
 
 bool prefetcher::prefetch_line(champsim::address pf_addr, bool fill_this_level, uint32_t prefetch_metadata) const
 {

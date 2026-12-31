@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef OOO_CPU_H
 #define OOO_CPU_H
@@ -37,6 +38,7 @@
 #include "champsim.h"
 #include "channel.h"
 #include "core_stats.h"
+#include "deque_replacements.h"
 #include "instruction.h"
 #include "modules.h"
 #include "msl/lru_table.h"
@@ -58,8 +60,8 @@ class CacheBus
 
 public:
   CacheBus(uint32_t cpu_idx, champsim::modules::channel_module* ll) : lower_level(ll), cpu(cpu_idx) {}
-  bool issue_read(request_type packet);
-  bool issue_write(request_type packet);
+  bool issue_read(request_type& packet);
+  bool issue_write(request_type& packet);
 };
 
 struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
@@ -75,7 +77,7 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
 
   LSQ_ENTRY(champsim::address addr, champsim::program_ordered<LSQ_ENTRY>::id_type id, champsim::address ip, std::array<uint8_t, 2> asid);
   void finish(ooo_model_instr& rob_entry) const;
-  void finish(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end) const;
+  ooo_model_instr& finish(champsim::ring_deque<ooo_model_instr>::iterator begin, champsim::ring_deque<ooo_model_instr>::iterator end) const;
 };
 
 // cpu
@@ -110,14 +112,22 @@ public:
   dib_type DIB;
 
   // reorder buffer, load/store queue, register file
-  std::deque<ooo_model_instr> IFETCH_BUFFER;
-  std::deque<ooo_model_instr> DISPATCH_BUFFER;
-  std::deque<ooo_model_instr> DECODE_BUFFER;
-  std::deque<ooo_model_instr> ROB;
-  std::deque<ooo_model_instr> DIB_HIT_BUFFER;
+  champsim::contiguous_deque<ooo_model_instr> IFETCH_BUFFER;
+  champsim::contiguous_deque<ooo_model_instr> DISPATCH_BUFFER;
+  champsim::contiguous_deque<ooo_model_instr> DECODE_BUFFER;
+  champsim::ring_deque<ooo_model_instr> ROB;
+  champsim::contiguous_deque<ooo_model_instr> DIB_HIT_BUFFER;
+
+  // instructions that can execute and instructions that have finished, both in program order, and counters
+  std::vector<ooo_model_instr*> ready_instrs, finished_instrs;
+  long num_scheduled = 0, num_unexecuted = 0; // number of scheduled instructions at the front of the ROB, and how many of them are not executed
+  std::size_t lq_occupancy = 0;               // number of occupied LQ entries
+  bool lq_may_issue = false, predict_branches_only = false;
+  static void insert_in_order(std::vector<ooo_model_instr*>& v, ooo_model_instr& x);
+  void check_finished(ooo_model_instr& x);
 
   std::vector<std::optional<LSQ_ENTRY>> LQ;
-  std::deque<LSQ_ENTRY> SQ;
+  champsim::contiguous_deque<LSQ_ENTRY> SQ;
 
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;
@@ -139,7 +149,7 @@ public:
   champsim::chrono::clock::time_point fetch_resume_time{};
 
   const long IN_QUEUE_SIZE;
-  std::deque<ooo_model_instr> input_queue;
+  champsim::contiguous_deque<ooo_model_instr> input_queue;
 
   CacheBus L1I_bus, L1D_bus;
   champsim::modules::cache_module* l1i;
@@ -167,7 +177,7 @@ public:
   bool do_init_instruction(ooo_model_instr& instr);
   bool do_predict_branch(ooo_model_instr& instr);
   void do_check_dib(ooo_model_instr& instr);
-  bool do_fetch_instruction(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end);
+  bool do_fetch_instruction(champsim::contiguous_deque<ooo_model_instr>::iterator begin, champsim::contiguous_deque<ooo_model_instr>::iterator end);
   void do_dib_update(const ooo_model_instr& instr);
   void do_scheduling(ooo_model_instr& instr);
   void do_execution(ooo_model_instr& instr);
@@ -238,9 +248,11 @@ public:
         L1D_bus(builder.get_parameter<uint8_t>("cpu"), builder.get_parameter<champsim::modules::channel_module*>("data_queues")),
         l1i(builder.get_parameter<champsim::modules::cache_module*>("l1i"))
   {
+    ROB.reserve(ROB_SIZE);
     // Construct branch predictor submodules
     for (const auto& sub : builder.get_submodules("branch_predictor"))
       branch_module_pimpl.push_back(champsim::modules::branch_predictor::create_instance(sub, static_cast<champsim::modules::core_module*>(this)));
+    predict_branches_only = std::all_of(branch_module_pimpl.begin(), branch_module_pimpl.end(), [](const auto* bp) { return bp->predicts_branches_only(); });
 
     // Construct BTB submodules
     for (const auto& sub : builder.get_submodules("btb"))

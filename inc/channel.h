@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef CHANNEL_H
 #define CHANNEL_H
@@ -28,6 +29,7 @@
 #include "address.h"
 #include "cache_stats.h"
 #include "champsim.h"
+#include "deque_replacements.h"
 #include "modules.h"
 #include "packet.h"
 
@@ -51,8 +53,8 @@ public:
   using request_type = request;
   using stats_type = cache_queue_stats;
 
-  std::deque<request_type> RQ{}, PQ{}, WQ{};
-  std::deque<response_type> returned{};
+  champsim::contiguous_deque<request_type> RQ{}, PQ{}, WQ{};
+  champsim::contiguous_deque<response_type> returned{};
 
   stats_type sim_stats{}, roi_stats{};
 
@@ -71,10 +73,10 @@ public:
   [[nodiscard]] std::size_t wq_size() const override;
   [[nodiscard]] std::size_t pq_size() const override;
 
-  std::deque<request_type>& get_rq() override { return RQ; }
-  std::deque<request_type>& get_wq() override { return WQ; }
-  std::deque<request_type>& get_pq() override { return PQ; }
-  std::deque<response_type>& get_returned() override { return returned; }
+  champsim::contiguous_deque<request_type>& get_rq() override { return RQ; }
+  champsim::contiguous_deque<request_type>& get_wq() override { return WQ; }
+  champsim::contiguous_deque<request_type>& get_pq() override { return PQ; }
+  champsim::contiguous_deque<response_type>& get_returned() override { return returned; }
 
   stats_type& get_sim_stats() override { return sim_stats; }
   stats_type& get_roi_stats() override { return roi_stats; }

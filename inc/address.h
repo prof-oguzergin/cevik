@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 /** \file */
 
@@ -217,7 +218,7 @@ private:
   using self_type = address_slice<extent_type>;
   constexpr static bool is_static = detail::extent_is_static<extent_type>;
 
-  extent_type extent;
+  [[no_unique_address]] extent_type extent;
 
   underlying_type value{};
 

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified for Cevik. See CEVIK.md.
 
 #ifndef REPEATABLE_H
 #define REPEATABLE_H
@@ -35,13 +36,23 @@ struct repeatable {
 
   auto operator()()
   {
+    reopen_if_finished();
+    return intern_();
+  }
+
+  void read_into(ooo_model_instr& slot)
+  {
+    reopen_if_finished();
+    intern_.read_into(slot);
+  }
+
+  void reopen_if_finished()
+  {
     // Reopen trace if we've reached the end of the file
     if (intern_.eof()) {
       fmt::print("*** Reached end of trace: {}\n", args_);
       intern_ = T{std::apply([](auto... x) { return T{x...}; }, args_)};
     }
-
-    return intern_();
   }
 
   [[nodiscard]] bool eof() const { return false; }
