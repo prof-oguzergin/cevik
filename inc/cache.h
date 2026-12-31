@@ -45,7 +45,6 @@
 #include "modules.h"
 #include "operable.h"
 #include "util/to_underlying.h" // for to_underlying
-#include "waitable.h"
 
 class CACHE : public champsim::modules::cache_module
 {
@@ -95,7 +94,8 @@ public:
       champsim::address data;
       uint32_t pf_metadata;
     };
-    champsim::waitable<returned_value> data_promise{};
+    returned_value returned_data{};
+    champsim::chrono::clock::time_point ready_time = champsim::chrono::clock::time_point::max();
     uint32_t cpu;
 
     access_type type;
@@ -106,7 +106,7 @@ public:
     champsim::chrono::clock::time_point time_enqueued;
 
     champsim::instr_range* waiting = nullptr;
-    uint64_t return_mask = 0; // the upper channels that get the response, one bit per entry of upper_channels
+    uint64_t return_mask = 0;
 
     fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued);
     static fill_type merge(const fill_type& predecessor, const fill_type& successor);
@@ -121,7 +121,6 @@ private:
   void finish_translation(const response_type& packet);
 
   void issue_translation(tag_lookup_type& q_entry) const;
-  std::vector<champsim::channel*> upper_channels; // the upper channels in a fixed order
   void respond(uint64_t return_mask, const response_type& r);
 
 public:
@@ -129,10 +128,36 @@ public:
 
 private:
   static BLOCK fill_block(const fill_type& fill, uint32_t metadata);
-  using set_type = std::vector<BLOCK>;
 
-  std::pair<set_type::iterator, set_type::iterator> get_set_span(champsim::address address);
-  [[nodiscard]] std::pair<set_type::const_iterator, set_type::const_iterator> get_set_span(champsim::address address) const;
+public:
+  // The blocks. The cache itself uses raw(). Every non-const access from outside sets exposed. From then on the tags of a set are copied from the
+  // blocks before each lookup.
+  class block_array
+  {
+    std::vector<BLOCK> blocks;
+    friend class CACHE;
+    std::vector<BLOCK>& raw() { return blocks; }
+    const std::vector<BLOCK>& raw() const { return blocks; }
+
+  public:
+    bool exposed = false;
+    using value_type = BLOCK;
+    explicit block_array(std::size_t n) : blocks(n) {}
+    BLOCK& operator[](std::size_t i) { exposed = true; return blocks[i]; }
+    const BLOCK& operator[](std::size_t i) const { return blocks[i]; }
+    BLOCK& at(std::size_t i) { exposed = true; return blocks.at(i); }
+    const BLOCK& at(std::size_t i) const { return blocks.at(i); }
+    auto begin() { exposed = true; return blocks.begin(); }
+    auto end() { exposed = true; return blocks.end(); }
+    auto begin() const { return blocks.begin(); }
+    auto end() const { return blocks.end(); }
+    BLOCK* data() { exposed = true; return blocks.data(); }
+    const BLOCK* data() const { return blocks.data(); }
+    std::size_t size() const { return blocks.size(); }
+  };
+
+private:
+
   [[nodiscard]] long get_set_index(champsim::address address) const;
 
   template <typename T>
@@ -149,13 +174,39 @@ private:
 
   champsim::flat_queue<tag_lookup_type> internal_PQ{};
   champsim::flat_queue<tag_lookup_type> inflight_tag_check{};
-  champsim::flat_queue<tag_lookup_type> translation_stash{};
+  champsim::flat_queue<tag_lookup_type> translation_stash{}; // untranslated requests
+  std::size_t unissued_translations = 0;                     // entries of the stash whose translation could not be requested yet
+
+  // Tag array: the block address of each way, or INVALID_TAG. It is a copy that makes lookups fast. The blocks remain authoritative.
+  static constexpr uint64_t INVALID_TAG = ~uint64_t{0};
+  std::vector<uint64_t> tags;
+  unsigned offset_shift = 0;
+  uint64_t set_mask = 0;
+  uint64_t tag_of(champsim::address a) const { return a.to<uint64_t>() >> offset_shift; }
+  std::size_t set_base(champsim::address a) const { return static_cast<std::size_t>((tag_of(a) & set_mask) * NUM_WAY); }
+  void sync_tags(std::size_t base);
+  long find_way(champsim::address a);         // the first valid way that matches, or NUM_WAY
+  long find_invalid_way(champsim::address a); // the first invalid way, or NUM_WAY
+  void check_tags_in_shadow(std::size_t base);
+
+  std::vector<champsim::channel*> upper_channels; // the upper channels in a fixed order
+  champsim::channel* lower_channel = nullptr;
+  champsim::channel* translation_channel = nullptr;
+  bool may_sleep = false;                // the units at both ends of every channel are known
+  bool replacements_keep_blocks = false; // all replacement policies promise not to write to the blocks
+  uint32_t pref_activate_bits = 0;
+  std::size_t upper_rotation = 0;   // rotation of the order in which the upper channels are served
+  std::vector<uint32_t> tag_misses; // scratch space of the tag check
+  std::vector<uint32_t> unfinished;
+  long blocked_translations = 0;
+  void init_channels_and_tags();
+  void compute_wake_time(long progress);
 
   std::vector<champsim::modules::prefetcher*> pref_module_pimpl;
   std::vector<champsim::modules::replacement*> repl_module_pimpl;
 
 public:
-  std::vector<channel_type*> upper_levels;
+  mutable std::vector<channel_type*> upper_levels;
   channel_type* lower_level;
   channel_type* lower_translate;
 
@@ -166,7 +217,7 @@ public:
   champsim::chrono::clock::duration HIT_LATENCY;
   champsim::chrono::clock::duration FILL_LATENCY;
   champsim::data::bits OFFSET_BITS;
-  set_type block{static_cast<typename set_type::size_type>(NUM_SET * NUM_WAY)};
+  block_array block{static_cast<std::size_t>(NUM_SET * NUM_WAY)};
   champsim::bandwidth::maximum_type MAX_TAG, MAX_FILL;
   bool prefetch_as_load;
   bool match_offset_bits;
@@ -177,8 +228,22 @@ public:
 
   stats_type sim_stats, roi_stats;
 
-  champsim::flat_queue<fill_type> MSHR;
-  champsim::flat_queue<fill_type> inflight_fills;
+  // The block addresses are in a separate contiguous column, so a search does not touch the records.
+  struct fill_queue {
+    champsim::flat_queue<fill_type> entries;
+    champsim::flat_queue<uint64_t> tags;
+    std::size_t size() const { return entries.size(); }
+    bool empty() const { return entries.empty(); }
+    void push_back(const fill_type& x, uint64_t tag) { entries.push_back(x); tags.push_back(tag); }
+    void drop_front(std::size_t n) { entries.drop_front(n); tags.drop_front(n); }
+    std::size_t find(uint64_t tag) const { std::size_t i = 0; const auto* first = tags.begin(); while (i < tags.size() && first[i] != tag) ++i; return i; }
+  };
+  fill_queue MSHR;
+  fill_queue inflight_fills;
+
+  void add_sleep_counters(long n) final;
+  void run_cycle_hook() final;
+  std::string shadow_name() const final { return NAME; }
 
   long operate() final;
   void initialize() final;
@@ -276,8 +341,7 @@ public:
     // Construct replacement submodules
     for (const auto& sub : builder.get_submodules("replacement"))
       repl_module_pimpl.push_back(champsim::modules::replacement::create_instance(sub, static_cast<champsim::modules::cache_module*>(this)));
-    for (auto* ul : upper_levels)
-      upper_channels.push_back(champsim::channel::from_module(ul));
+    init_channels_and_tags();
   }
 
   CACHE(const CACHE&) = delete;

@@ -66,7 +66,8 @@ CACHE::fill_type CACHE::fill_type::merge(const fill_type& predecessor, const fil
       ((successor.type != access_type::PREFETCH && predecessor.type == access_type::PREFETCH)) ? successor.time_enqueued : predecessor.time_enqueued;
   retval.waiting = champsim::instr_range::merge(predecessor.waiting, successor.waiting);
   retval.return_mask = predecessor.return_mask | successor.return_mask;
-  retval.data_promise = predecessor.data_promise;
+  retval.returned_data = predecessor.returned_data;
+  retval.ready_time = predecessor.ready_time;
 
   if constexpr (champsim::debug_print) {
     if (successor.type == access_type::PREFETCH) {
@@ -91,7 +92,7 @@ auto CACHE::fill_block(const fill_type& fill, uint32_t metadata) -> BLOCK
   to_fill.dirty = (fill.type == access_type::WRITE);
   to_fill.address = fill.address;
   to_fill.v_address = fill.v_address;
-  to_fill.data = fill.data_promise->data;
+  to_fill.data = fill.returned_data.data;
   to_fill.pf_metadata = metadata;
 
   return to_fill;
@@ -116,10 +117,14 @@ bool CACHE::handle_fill(const fill_type& fill)
   cpu = fill.cpu;
 
   // find victim
-  auto [set_begin, set_end] = get_set_span(fill.address);
-  auto way = std::find_if_not(set_begin, set_end, [](const auto& x) { return x.valid; });
+  const auto base = set_base(fill.address);
+  auto* const set_begin = block.raw().data() + base;
+  auto* const set_end = set_begin + NUM_WAY;
+  auto way = set_begin + find_invalid_way(fill.address);
   if (way == set_end) {
-    way = std::next(set_begin, impl_find_victim(fill.cpu, fill.instr_id, get_set_index(fill.address), &*set_begin, fill.ip, fill.address, fill.type));
+    state_changed = true;
+    way = set_begin + impl_find_victim(fill.cpu, fill.instr_id, get_set_index(fill.address), set_begin, fill.ip, fill.address, fill.type);
+    if (!replacements_keep_blocks) sync_tags(base); // it may have written through a const_cast
   }
   assert(set_begin <= way);
   assert(way <= set_end);
@@ -129,7 +134,7 @@ bool CACHE::handle_fill(const fill_type& fill)
   if constexpr (champsim::debug_print) {
     fmt::print("[{}] {} instr_id: {} address: {} v_address: {} set: {} way: {} type: {} prefetch_metadata: {} cycle_enqueued: {} cycle: {}\n", NAME, __func__,
                fill.instr_id, fill.address, fill.v_address, get_set_index(fill.address), way_idx, access_type_names.at(champsim::to_underlying(fill.type)),
-               fill.data_promise->pf_metadata, (fill.time_enqueued.time_since_epoch()) / clock_period, (current_time.time_since_epoch()) / clock_period);
+               fill.returned_data.pf_metadata, (fill.time_enqueued.time_since_epoch()) / clock_period, (current_time.time_since_epoch()) / clock_period);
   }
 
   if (way != set_end && way->valid && way->dirty) {
@@ -146,10 +151,10 @@ bool CACHE::handle_fill(const fill_type& fill)
 
     if constexpr (champsim::debug_print) {
       fmt::print("[{}] {} evict address: {} v_address: {} prefetch_metadata: {}\n", NAME, __func__, writeback_packet.address, writeback_packet.v_address,
-                 fill.data_promise->pf_metadata);
+                 fill.returned_data.pf_metadata);
     }
 
-    auto success = lower_level->add_wq(writeback_packet);
+    auto success = lower_channel->add_wq(writeback_packet);
     if (!success) {
       return false;
     }
@@ -161,7 +166,7 @@ bool CACHE::handle_fill(const fill_type& fill)
   }
 
   auto metadata_thru = impl_prefetcher_cache_fill(module_address(fill), get_set_index(fill.address), way_idx, (fill.type == access_type::PREFETCH),
-                                                  evicting_address, fill.data_promise->pf_metadata);
+                                                  evicting_address, fill.returned_data.pf_metadata);
   impl_replacement_cache_fill(fill.cpu, get_set_index(fill.address), way_idx, module_address(fill), fill.ip, evicting_address, fill.type);
 
   if (way != set_end) {
@@ -174,6 +179,7 @@ bool CACHE::handle_fill(const fill_type& fill)
     }
 
     *way = fill_block(fill, metadata_thru);
+    tags[base + static_cast<std::size_t>(way_idx)] = tag_of(fill.address);
   }
 
   // COLLECT STATS
@@ -181,7 +187,7 @@ bool CACHE::handle_fill(const fill_type& fill)
     sim_stats.total_miss_latency_cycles += (current_time - (fill.time_enqueued + clock_period)) / clock_period;
   sim_stats.fill.increment(std::pair{fill.type, fill.cpu});
 
-  respond(fill.return_mask, response_type{fill.address, fill.v_address, fill.data_promise->data, metadata_thru, fill.waiting});
+  respond(fill.return_mask, response_type{fill.address, fill.v_address, fill.returned_data.data, metadata_thru, fill.waiting});
 
   return true;
 }
@@ -191,8 +197,10 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
   cpu = handle_pkt.cpu;
 
   // access cache
-  auto [set_begin, set_end] = get_set_span(handle_pkt.address);
-  auto way = std::find_if(set_begin, set_end, [matcher = matches_address(handle_pkt.address)](const auto& x) { return x.valid && matcher(x); });
+  state_changed = true; // modules are called below
+  auto* const set_begin = block.raw().data() + set_base(handle_pkt.address);
+  auto* const set_end = set_begin + NUM_WAY;
+  auto way = set_begin + find_way(handle_pkt.address);
   const auto hit = (way != set_end);
   const auto useful_prefetch = (hit && way->prefetch && !handle_pkt.prefetch_from_this);
 
@@ -261,17 +269,15 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
   cpu = handle_pkt.cpu;
 
   // check mshr
-  auto fill_entry = std::find_if(std::begin(MSHR), std::end(MSHR), matches_address(handle_pkt.address));
+  const auto tag = tag_of(handle_pkt.address);
+  fill_type* fill_entry = nullptr;
+  if (auto i = MSHR.find(tag); i < MSHR.size())
+    fill_entry = &MSHR.entries[i];
+  else if (i = inflight_fills.find(tag); i < inflight_fills.size()) // check inflight fills
+    fill_entry = &inflight_fills.entries[i];
   bool mshr_full = (MSHR.size() == MSHR_SIZE);
 
-  // check inflight fills
-  bool found = fill_entry != MSHR.end();
-  if (!found) {
-    fill_entry = std::find_if(inflight_fills.begin(), inflight_fills.end(), matches_address(handle_pkt.address));
-    found = fill_entry != inflight_fills.end();
-  }
-
-  if (found) // miss or fill already inflight
+  if (fill_entry != nullptr) // miss or fill already inflight
   {
     if (fill_entry->type == access_type::PREFETCH && handle_pkt.type != access_type::PREFETCH) {
       // Mark the prefetch as useful
@@ -292,7 +298,7 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
 
     const bool send_to_rq = (prefetch_as_load || handle_pkt.type != access_type::PREFETCH);
     const auto fwd_pkt = forward_packet(handle_pkt);
-    bool success = send_to_rq ? lower_level->add_rq(fwd_pkt) : lower_level->add_pq(fwd_pkt);
+    bool success = send_to_rq ? lower_channel->add_rq(fwd_pkt) : lower_channel->add_pq(fwd_pkt);
 
     if (!success) {
       return false;
@@ -300,7 +306,7 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
 
     // Allocate an MSHR
     if (fwd_pkt.response_requested) {
-      MSHR.emplace_back(handle_pkt, current_time);
+      MSHR.push_back(fill_type{handle_pkt, current_time}, tag);
     }
   }
 
@@ -318,39 +324,88 @@ bool CACHE::handle_write(const tag_lookup_type& handle_pkt)
   }
 
   fill_type to_allocate{handle_pkt, current_time};
-  to_allocate.data_promise.ready_at(current_time + (warmup ? champsim::chrono::clock::duration{} : FILL_LATENCY));
-  inflight_fills.push_back(to_allocate);
+  to_allocate.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : FILL_LATENCY);
+  inflight_fills.push_back(to_allocate, tag_of(to_allocate.address));
 
   sim_stats.misses.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
   return true;
 }
 
-template <bool UpdateRequest>
-auto CACHE::initiate_tag_check(champsim::modules::channel_module* ul)
+void CACHE::init_channels_and_tags()
 {
-  uint64_t bit = 0;
-  if constexpr (UpdateRequest)
-    bit = uint64_t{1} << std::distance(upper_channels.begin(), std::find(upper_channels.begin(), upper_channels.end(), ul));
-  return [time = current_time + (warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY), ul, bit](const auto& entry) {
-    CACHE::tag_lookup_type retval{entry};
-    retval.event_cycle = time;
+  // The ends of the channels. upper_levels rotates in every cycle, upper_channels keeps the initial order.
+  if (std::size(upper_levels) > 64) {
+    fmt::print("[{}] ERROR: more than 64 upper levels\n", NAME);
+    std::exit(-1);
+  }
+  for (auto* ul : upper_levels) {
+    upper_channels.push_back(champsim::channel::from_module(ul));
+    upper_channels.back()->receiver = this;
+  }
+  lower_channel = champsim::channel::from_module(lower_level);
+  if (lower_channel != nullptr) lower_channel->senders.push_back(this);
+  translation_channel = champsim::channel::from_module(lower_translate);
+  if (translation_channel != nullptr && translation_channel != lower_channel) translation_channel->senders.push_back(this);
 
-    if constexpr (UpdateRequest) {
-      if (entry.response_requested) {
-        retval.return_mask = bit;
-      }
-    } else {
-      (void)ul; // supress warning about ul being unused
+  offset_shift = static_cast<unsigned>(champsim::to_underlying(OFFSET_BITS));
+  set_mask = (uint64_t{1} << champsim::lg2(NUM_SET)) - 1;
+  tags.assign(static_cast<std::size_t>(NUM_SET) * NUM_WAY, INVALID_TAG);
+  replacements_keep_blocks = std::all_of(repl_module_pimpl.begin(), repl_module_pimpl.end(), [](const auto* r) { return r->replacement_keeps_blocks(); });
+  for (auto t : pref_activate_mask) pref_activate_bits |= 1u << champsim::to_underlying(t);
+}
+
+void CACHE::sync_tags(std::size_t base)
+{
+  for (std::size_t i = base; i < base + NUM_WAY; ++i) {
+    const auto& b = block.raw()[i];
+    tags[i] = b.valid ? tag_of(b.address) : INVALID_TAG;
+  }
+}
+
+void CACHE::check_tags_in_shadow(std::size_t base)
+{
+  for (std::size_t i = base; i < base + NUM_WAY; ++i) {
+    const auto& b = block.raw()[i];
+    if (tags[i] != (b.valid ? tag_of(b.address) : INVALID_TAG)) {
+      report_shadow_violation(NAME, "a block was changed without notice", static_cast<long>(current_time.time_since_epoch() / clock_period));
+      sync_tags(base);
+      return;
     }
+  }
+}
 
-    if constexpr (champsim::debug_print) {
-      fmt::print("[TAG] initiate_tag_check instr_id: {} address: {} v_address: {} type: {} response_requested: {}\n", retval.instr_id, retval.address,
-                 retval.v_address, access_type_names.at(champsim::to_underlying(retval.type)), retval.return_mask != 0);
-    }
+long CACHE::find_way(champsim::address a)
+{
+  const auto base = set_base(a);
+  if (__builtin_expect(block.exposed, 0)) sync_tags(base);
+  if (shadow_mode) check_tags_in_shadow(base);
+  const auto tag = tag_of(a);
+  long i = 0;
+#if !CHAMPSIM_TAG_ARRAY
+  const auto* blocks = block.raw().data() + base;
+  while (i < static_cast<long>(NUM_WAY) && !(blocks[i].valid && tag_of(blocks[i].address) == tag)) ++i;
+  return i;
+#endif
+  const auto* set_tags = tags.data() + base;
+  while (i < static_cast<long>(NUM_WAY) && set_tags[i] != tag) ++i;
+  return i;
+}
 
-    return retval;
-  };
+long CACHE::find_invalid_way(champsim::address a)
+{
+  const auto base = set_base(a);
+  if (__builtin_expect(block.exposed, 0)) sync_tags(base);
+  if (shadow_mode) check_tags_in_shadow(base);
+  long i = 0;
+#if !CHAMPSIM_TAG_ARRAY
+  const auto* blocks = block.raw().data() + base;
+  while (i < static_cast<long>(NUM_WAY) && blocks[i].valid) ++i;
+  return i;
+#endif
+  const auto* set_tags = tags.data() + base;
+  while (i < static_cast<long>(NUM_WAY) && set_tags[i] != INVALID_TAG) ++i;
+  return i;
 }
 
 void CACHE::respond(uint64_t return_mask, const response_type& r)
@@ -369,132 +424,162 @@ void CACHE::respond(uint64_t return_mask, const response_type& r)
 
 long CACHE::operate()
 {
-  // fast exit if there is no work
-  if (lower_level->get_returned().empty() && (lower_translate == nullptr || lower_translate->get_returned().empty())
-      && (inflight_fills.empty() || !inflight_fills.front().data_promise.is_ready_at(current_time)) && translation_stash.empty() && internal_PQ.empty()
+  if (CHAMPSIM_EARLY_RETURN && !CHAMPSIM_SLEEP && (lower_channel == nullptr || lower_channel->returned.empty())
+      && (translation_channel == nullptr || translation_channel->returned.empty())
+      && (inflight_fills.empty() || inflight_fills.entries.front().ready_time > current_time) && translation_stash.empty() && internal_PQ.empty()
       && (inflight_tag_check.empty() || inflight_tag_check.front().event_cycle > current_time)
-      && std::all_of(std::begin(upper_levels), std::end(upper_levels),
-                     [](auto* ul) { return ul->get_rq().empty() && ul->get_wq().empty() && ul->get_pq().empty(); })) {
-    if (std::size(upper_levels) > 1)
+      && std::all_of(std::begin(upper_channels), std::end(upper_channels), [](const auto* ul) { return ul->RQ.empty() && ul->WQ.empty() && ul->PQ.empty(); })) {
+    if (std::size(upper_levels) > 1) {
       std::rotate(upper_levels.begin(), upper_levels.begin() + 1, upper_levels.end());
+      if (++upper_rotation == std::size(upper_channels)) upper_rotation = 0;
+    }
     impl_prefetcher_cycle_operate();
     return 0;
   }
 
   long progress{0};
-
-  auto is_ready = [time = current_time](const auto& entry) {
-    return entry.event_cycle <= time;
-  };
-  auto is_translated = [](const auto& entry) {
-    return entry.is_translated;
-  };
+  state_changed = false;
+  const auto now = current_time;
 
   // Finish returns
-  std::for_each(std::cbegin(lower_level->get_returned()), std::cend(lower_level->get_returned()), [this](const auto& pkt) { this->finish_packet(pkt); });
-  progress += std::distance(std::cbegin(lower_level->get_returned()), std::cend(lower_level->get_returned()));
-  lower_level->get_returned().clear();
+  if (lower_channel != nullptr && !lower_channel->returned.empty()) {
+    for (const auto& pkt : lower_channel->returned) finish_packet(pkt);
+    progress += static_cast<long>(lower_channel->returned.size());
+    lower_channel->returned.clear();
+  }
 
   // Finish translations
-  if (lower_translate != nullptr) {
-    std::for_each(std::cbegin(lower_translate->get_returned()), std::cend(lower_translate->get_returned()),
-                  [this](const auto& pkt) { this->finish_translation(pkt); });
-    progress += std::distance(std::cbegin(lower_translate->get_returned()), std::cend(lower_translate->get_returned()));
-    lower_translate->get_returned().clear();
+  if (translation_channel != nullptr && !translation_channel->returned.empty()) {
+    for (const auto& pkt : translation_channel->returned) finish_translation(pkt);
+    progress += static_cast<long>(translation_channel->returned.size());
+    translation_channel->returned.clear();
   }
 
   // Perform fills
-  champsim::bandwidth fill_bw{MAX_FILL};
-  auto [fill_begin, fill_end] = champsim::get_span_p(std::cbegin(inflight_fills), std::cend(inflight_fills), fill_bw,
-                                                     [time = current_time](const auto& x) { return x.data_promise.is_ready_at(time); });
-  auto complete_end = std::find_if_not(fill_begin, fill_end, [this](const auto& x) { return this->handle_fill(x); });
-  fill_bw.consume(std::distance(fill_begin, complete_end));
-  inflight_fills.erase(fill_begin, complete_end);
+  {
+    std::size_t n = 0;
+    const auto max_fills = static_cast<std::size_t>(champsim::to_underlying(MAX_FILL));
+    while (n < max_fills && n < inflight_fills.size() && inflight_fills.entries[n].ready_time <= now && handle_fill(inflight_fills.entries[n])) ++n;
+    inflight_fills.drop_front(n);
+    progress += static_cast<long>(n);
+  }
 
   // Initiate tag checks
-  const champsim::bandwidth::maximum_type bandwidth_from_tag_checks{champsim::to_underlying(MAX_TAG) * (long)(HIT_LATENCY / clock_period)
-                                                                    - (long)std::size(inflight_tag_check)};
-  champsim::bandwidth initiate_tag_bw{std::clamp(bandwidth_from_tag_checks, champsim::bandwidth::maximum_type{0}, MAX_TAG)};
-  // Admission throttle: cap in-flight untranslated tag checks at MSHR_SIZE.
-  // Counted fresh (not a start-of-cycle snapshot) so the cap tightens as
-  // untranslated entries are admitted this cycle. Translated entries and
-  // non-translating caches are never throttled. finish_translation re-admits
-  // translated entries directly, so there is nothing to pull from the stash here.
-  auto can_translate = [this](const auto& entry) {
-    return entry.is_translated || lower_translate == nullptr
-           || (std::count_if(std::begin(inflight_tag_check), std::end(inflight_tag_check), [](const auto& e) { return !e.is_translated; })
-               + static_cast<long>(std::size(translation_stash)))
-                  < static_cast<long>(MSHR_SIZE);
-  };
-  [[maybe_unused]] static std::vector<long long> channels_bandwidth_consumed{};
+  const auto max_tag = champsim::to_underlying(MAX_TAG);
+  long bandwidth_left = std::clamp(max_tag * static_cast<long>(HIT_LATENCY / clock_period) - static_cast<long>(std::size(inflight_tag_check)), 0l, max_tag);
 
   if (std::size(upper_levels) > 1) {
     std::rotate(upper_levels.begin(), upper_levels.begin() + 1, upper_levels.end());
+    if (++upper_rotation == std::size(upper_channels)) upper_rotation = 0;
   }
 
-  // upper levels get an equal portion of the remaining bandwidth
-  champsim::bandwidth::maximum_type per_upper_bandwidth =
-      std::size(upper_levels) >= 1
-          ? (champsim::bandwidth::maximum_type)std::max((size_t)initiate_tag_bw.amount_remaining() / std::size(upper_levels), size_t{1})
-          : champsim::bandwidth::maximum_type{};
-
-  for (auto* ul : upper_levels) {
-    for (auto q : {std::ref(ul->get_wq()), std::ref(ul->get_rq()), std::ref(ul->get_pq())}) {
-      // this needs to be in this loop, we need to ensure that for cases where bandwidth doesn't divide nicely across upstreams,
-      // we don't accidentally consume more bandwidth than expected
-      champsim::bandwidth per_upper_tag_bw{std::min(per_upper_bandwidth, champsim::bandwidth::maximum_type{initiate_tag_bw.amount_remaining()})};
-      auto bandwidth_consumed =
-          champsim::transform_while_n(q.get(), std::back_inserter(inflight_tag_check), per_upper_tag_bw, can_translate, initiate_tag_check<true>(ul));
-      if constexpr (champsim::debug_print)
-        channels_bandwidth_consumed.push_back(bandwidth_consumed);
-      initiate_tag_bw.consume(bandwidth_consumed);
+  // Admission throttle: cap in-flight untranslated tag checks at MSHR_SIZE. New untranslated requests go directly to the end of the stash.
+  const auto old_stash_size = std::size(translation_stash);
+  const auto tag_check_time = now + (warmup ? champsim::chrono::clock::duration{} : HIT_LATENCY);
+  auto admit = [&](auto& q, long max_requests, uint64_t bit) {
+    const bool accepts_untranslated = translation_channel == nullptr || std::size(translation_stash) < MSHR_SIZE;
+    std::size_t n = 0;
+    for (; static_cast<long>(n) < max_requests && n < std::size(q); ++n) {
+      if (!q[n].is_translated && !accepts_untranslated) break;
+      tag_lookup_type x{q[n]};
+      x.event_cycle = tag_check_time;
+      if constexpr (std::is_same_v<std::decay_t<decltype(q[n])>, request_type>)
+        x.return_mask = q[n].response_requested ? bit : 0;
+      (x.is_translated ? inflight_tag_check : translation_stash).push_back(x);
     }
+    bandwidth_left -= static_cast<long>(n);
+    progress += static_cast<long>(n);
+    return n;
+  };
+
+  if (bandwidth_left > 0) {
+    // upper levels get an equal portion of the remaining bandwidth
+    const long share = std::empty(upper_channels) ? 0 : std::max(bandwidth_left / static_cast<long>(std::size(upper_channels)), 1l);
+    for (std::size_t i = 0; i < std::size(upper_channels); ++i) {
+      auto j = upper_rotation + i;
+      if (j >= std::size(upper_channels)) j -= std::size(upper_channels);
+      auto& ul = *upper_channels[j];
+      const auto bit = uint64_t{1} << j;
+      if (!ul.WQ.empty()) ul.take_wq(admit(ul.WQ, std::min(share, bandwidth_left), bit));
+      if (!ul.RQ.empty()) ul.take_rq(admit(ul.RQ, std::min(share, bandwidth_left), bit));
+      if (!ul.PQ.empty()) ul.take_pq(admit(ul.PQ, std::min(share, bandwidth_left), bit));
+    }
+    if (!internal_PQ.empty()) internal_PQ.drop_front(admit(internal_PQ, bandwidth_left, 0));
   }
 
-  auto pq_bandwidth_consumed =
-      champsim::transform_while_n(internal_PQ, std::back_inserter(inflight_tag_check), initiate_tag_bw, can_translate, initiate_tag_check<false>());
-  initiate_tag_bw.consume(pq_bandwidth_consumed);
-
-  // Issue translations
-  std::for_each(std::begin(inflight_tag_check), std::end(inflight_tag_check), [this](auto& x) { this->issue_translation(x); });
-  std::for_each(std::begin(translation_stash), std::end(translation_stash), [this](auto& x) { this->issue_translation(x); });
-
-  // Park EVERY untranslated entry in the stash, not only those already ready.
-  // The tag check cannot begin before translation resolves the physical set
-  // index, and while parked the entry cannot block translated entries behind it.
-  // finish_translation re-admits it, timing the tag check from translation.
-  auto [last_not_missed, stash_end] = champsim::extract_if(std::begin(inflight_tag_check), std::end(inflight_tag_check), std::back_inserter(translation_stash),
-                                                           [is_translated](const auto& x) { return !is_translated(x); });
-  progress += std::distance(last_not_missed, std::end(inflight_tag_check));
-  inflight_tag_check.erase(last_not_missed, std::end(inflight_tag_check));
+  // Issue translations: first the new requests, then those that could not be issued before
+  if (const auto stash_size = std::size(translation_stash); stash_size > old_stash_size || unissued_translations > 0) {
+    for (auto i = old_stash_size; i < stash_size; ++i) {
+      issue_translation(translation_stash[i]);
+      unissued_translations += !translation_stash[i].translate_issued;
+    }
+    progress += static_cast<long>(stash_size - old_stash_size);
+    if (unissued_translations > 0)
+      for (std::size_t i = 0; i < old_stash_size; ++i)
+        if (!translation_stash[i].translate_issued) {
+          issue_translation(translation_stash[i]);
+          if (translation_stash[i].translate_issued) {
+            --unissued_translations;
+            state_changed = true;
+          }
+        }
+  }
 
   // Perform tag checks
-  auto do_handle_miss = [this](const auto& pkt) {
-    if (pkt.type == access_type::WRITE && !this->match_offset_bits) {
-      return this->handle_write(pkt); // Treat writes (that is, writebacks) like fills
+  if (!inflight_tag_check.empty() && inflight_tag_check.front().event_cycle <= now) {
+    std::size_t n = 0;
+    tag_misses.clear();
+    unfinished.clear();
+    while (n < static_cast<std::size_t>(max_tag) && n < std::size(inflight_tag_check) && inflight_tag_check[n].event_cycle <= now) ++n;
+    for (std::size_t i = 0; i < n; ++i)
+      if (!try_hit(inflight_tag_check[i])) tag_misses.push_back(static_cast<uint32_t>(i));
+    for (auto i : tag_misses) {
+      const auto& pkt = inflight_tag_check[i];
+      // Treat writes (that is, writebacks) like fills; treat writes (that is, stores) like reads
+      if (!((pkt.type == access_type::WRITE && !match_offset_bits) ? handle_write(pkt) : handle_miss(pkt))) unfinished.push_back(i);
     }
-    return this->handle_miss(pkt); // Treat writes (that is, stores) like reads
-  };
-  champsim::bandwidth tag_check_bw{MAX_TAG};
-  auto [tag_check_ready_begin, tag_check_ready_end] =
-      champsim::get_span_p(std::begin(inflight_tag_check), std::end(inflight_tag_check), tag_check_bw,
-                           [is_ready, is_translated](const auto& pkt) { return is_ready(pkt) && is_translated(pkt); });
-  auto hits_end = champsim::partition_in_place(tag_check_ready_begin, tag_check_ready_end, [this](const auto& pkt) { return this->try_hit(pkt); });
-  auto finish_tag_check_end = champsim::partition_in_place(hits_end, tag_check_ready_end, do_handle_miss);
-  tag_check_bw.consume(std::distance(tag_check_ready_begin, finish_tag_check_end));
-  inflight_tag_check.erase(tag_check_ready_begin, finish_tag_check_end);
-
-  impl_prefetcher_cycle_operate();
-
-  if constexpr (champsim::debug_print) {
-    fmt::print("[{}] {} cycle completed: {} tags checked: {} remaining: {} stash remaining: {} channel consumed: {} pq consumed {} unused consume "
-               "bw {}\n",
-               NAME, __func__, current_time.time_since_epoch() / clock_period, tag_check_bw.amount_consumed(), std::size(inflight_tag_check),
-               std::size(translation_stash), channels_bandwidth_consumed, pq_bandwidth_consumed, initiate_tag_bw.amount_remaining());
+    const auto num_finished = n - std::size(unfinished);
+    if (num_finished > 0) {
+      for (std::size_t j = std::size(unfinished); j-- > 0;)
+        if (unfinished[j] != num_finished + j) inflight_tag_check[num_finished + j] = inflight_tag_check[unfinished[j]];
+      inflight_tag_check.drop_front(num_finished);
+    }
+    progress += static_cast<long>(num_finished);
   }
 
-  return progress + fill_bw.amount_consumed() + initiate_tag_bw.amount_consumed() + tag_check_bw.amount_consumed();
+  impl_prefetcher_cycle_operate();
+  compute_wake_time(progress);
+  return progress;
 }
+
+void CACHE::compute_wake_time(long progress)
+{
+  wake_time = {};
+  if (!CHAMPSIM_SLEEP || progress != 0 || state_changed || !may_sleep) return;
+  sleep_needs_hook = !std::all_of(pref_module_pimpl.begin(), pref_module_pimpl.end(), [](const auto* p) { return p->prefetcher_cycle_is_idle(); });
+  if (!internal_PQ.empty() && sleep_needs_hook) return; // the hook may have issued a request in this cycle
+  auto earliest = time_point::max();
+  if (!inflight_fills.empty()) earliest = std::min(earliest, inflight_fills.entries.front().ready_time);
+  if (!inflight_tag_check.empty()) earliest = std::min(earliest, inflight_tag_check.front().event_cycle);
+  blocked_translations = static_cast<long>(unissued_translations);
+  has_sleep_counters = blocked_translations > 0 || std::size(upper_channels) > 1;
+  wake_time = earliest;
+}
+
+void CACHE::add_sleep_counters(long n)
+{
+  if (blocked_translations > 0) {
+    translation_channel->sim_stats.RQ_ACCESS += static_cast<uint64_t>(n * blocked_translations);
+    translation_channel->sim_stats.RQ_FULL += static_cast<uint64_t>(n * blocked_translations);
+  }
+  if (const auto num_upper = std::size(upper_channels); num_upper > 1) {
+    const auto steps = static_cast<std::size_t>(n) % num_upper;
+    std::rotate(upper_levels.begin(), upper_levels.begin() + static_cast<long>(steps), upper_levels.end());
+    upper_rotation = (upper_rotation + steps) % num_upper;
+  }
+}
+
+void CACHE::run_cycle_hook() { impl_prefetcher_cycle_operate(); }
 
 // LCOV_EXCL_START exclude deprecated function
 uint64_t CACHE::get_set(uint64_t address) const { return static_cast<uint64_t>(get_set_index(champsim::address{address})); }
@@ -502,43 +587,26 @@ uint64_t CACHE::get_set(uint64_t address) const { return static_cast<uint64_t>(g
 
 long CACHE::get_set_index(champsim::address address) const { return address.slice(champsim::dynamic_extent{OFFSET_BITS, champsim::lg2(NUM_SET)}).to<long>(); }
 
-template <typename It>
-std::pair<It, It> get_span(It anchor, typename std::iterator_traits<It>::difference_type set_idx, typename std::iterator_traits<It>::difference_type num_way)
-{
-  auto begin = std::next(anchor, set_idx * num_way);
-  return {std::move(begin), std::next(begin, num_way)};
-}
-
-auto CACHE::get_set_span(champsim::address address) -> std::pair<set_type::iterator, set_type::iterator>
-{
-  const auto set_idx = get_set_index(address);
-  assert(set_idx < NUM_SET);
-  return get_span(std::begin(block), static_cast<set_type::difference_type>(set_idx), NUM_WAY); // safe cast because of prior assert
-}
-
-auto CACHE::get_set_span(champsim::address address) const -> std::pair<set_type::const_iterator, set_type::const_iterator>
-{
-  const auto set_idx = get_set_index(address);
-  assert(set_idx < NUM_SET);
-  return get_span(std::cbegin(block), static_cast<set_type::difference_type>(set_idx), NUM_WAY); // safe cast because of prior assert
-}
-
 // LCOV_EXCL_START exclude deprecated function
 uint64_t CACHE::get_way(uint64_t address, uint64_t /*unused set index*/) const
 {
   champsim::address intern_addr{address};
-  auto [begin, end] = get_set_span(intern_addr);
+  auto begin = block.raw().begin() + static_cast<long>(set_base(intern_addr));
+  auto end = begin + NUM_WAY;
   return static_cast<uint64_t>(std::distance(begin, std::find_if(begin, end, matches_address(champsim::address{address}))));
 }
 // LCOV_EXCL_STOP
 
 long CACHE::invalidate_entry(champsim::address inval_addr)
 {
-  auto [begin, end] = get_set_span(inval_addr);
+  // As in ChampSim, this is the first way that matches, valid or not
+  auto begin = block.raw().begin() + static_cast<long>(set_base(inval_addr));
+  auto end = begin + NUM_WAY;
   auto inv_way = std::find_if(begin, end, matches_address(inval_addr));
 
   if (inv_way != end) {
     inv_way->valid = false;
+    tags[set_base(inval_addr) + static_cast<std::size_t>(std::distance(begin, inv_way))] = INVALID_TAG;
   }
 
   return std::distance(begin, inv_way);
@@ -561,6 +629,7 @@ bool CACHE::prefetch_line(champsim::address pf_addr, bool fill_this_level, uint3
   pf_packet.is_translated = !virtual_prefetch;
 
   internal_PQ.emplace_back(pf_packet, true, !fill_this_level);
+  wake_time = {};
   ++sim_stats.pf_issued;
 
   return true;
@@ -581,26 +650,29 @@ bool CACHE::prefetch_line(uint64_t /*deprecated*/, uint64_t /*deprecated*/, uint
 void CACHE::finish_packet(const response_type& packet)
 {
   // check MSHR information
-  auto mshr_entry = std::find_if(std::begin(MSHR), std::end(MSHR), matches_address(packet.address));
+  const auto i = MSHR.find(tag_of(packet.address));
 
   // sanity check
-  if (mshr_entry == MSHR.end()) {
+  if (i == MSHR.size()) {
     fmt::print(stderr, "[{}_MSHR] {} cannot find a matching entry! address: {} v_address: {}\n", NAME, __func__, packet.address, packet.v_address);
     assert(0);
   }
 
   // MSHR holds the most updated information about this request
-  fill_type::returned_value finished_value{packet.data, packet.pf_metadata};
-  mshr_entry->data_promise = champsim::waitable{finished_value, current_time + (warmup ? champsim::chrono::clock::duration{} : FILL_LATENCY)};
+  auto& mshr_entry = MSHR.entries[i];
+  mshr_entry.returned_data = {packet.data, packet.pf_metadata};
+  mshr_entry.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : FILL_LATENCY);
   if constexpr (champsim::debug_print) {
-    fmt::print("[{}_MSHR] finish_packet instr_id: {} address: {} data: {} type: {} current: {}\n", this->NAME, mshr_entry->instr_id, mshr_entry->address,
-               mshr_entry->data_promise->data, access_type_names.at(champsim::to_underlying(mshr_entry->type)), current_time.time_since_epoch() / clock_period);
+    fmt::print("[{}_MSHR] finish_packet instr_id: {} address: {} data: {} type: {} current: {}\n", this->NAME, mshr_entry.instr_id, mshr_entry.address,
+               mshr_entry.returned_data.data, access_type_names.at(champsim::to_underlying(mshr_entry.type)), current_time.time_since_epoch() / clock_period);
   }
 
-  if (mshr_entry != std::begin(MSHR))
-    std::iter_swap(mshr_entry, std::begin(MSHR));
-  inflight_fills.push_back(std::move(MSHR.front()));
-  MSHR.pop_front();
+  inflight_fills.push_back(mshr_entry, MSHR.tags[i]);
+  if (i != 0) {
+    mshr_entry = MSHR.entries.front();
+    MSHR.tags[i] = MSHR.tags.front();
+  }
+  MSHR.drop_front(1);
   champsim::instr_range::release(packet.waiting);
 }
 
@@ -629,12 +701,21 @@ void CACHE::finish_translation(const response_type& packet)
   // not compete for tag-check bandwidth with newly-admitted entries. Every
   // untranslated entry is parked, so inflight_tag_check holds only translated
   // entries and there is nothing left to mark there.
-  auto matched_end = std::stable_partition(std::begin(translation_stash), std::end(translation_stash), matches_vpage);
-  std::for_each(std::begin(translation_stash), matched_end, [&](auto& entry) {
-    mark_translated(entry);
-    inflight_tag_check.push_back(std::move(entry));
-  });
-  translation_stash.erase(std::begin(translation_stash), matched_end);
+  auto* kept = translation_stash.begin();
+  for (auto* x = translation_stash.begin(); x != translation_stash.end(); ++x) {
+    if (matches_vpage(*x)) {
+      if (!x->translate_issued) --unissued_translations;
+      mark_translated(*x);
+      inflight_tag_check.push_back(*x);
+    } else {
+      if (kept != x) *kept = *x;
+      ++kept;
+    }
+  }
+  if (kept != translation_stash.end()) {
+    if (translation_stash.size() == MSHR_SIZE) state_changed = true;
+    translation_stash.erase(kept, translation_stash.end());
+  }
   champsim::instr_range::release(packet.waiting);
 }
 
@@ -655,7 +736,7 @@ void CACHE::issue_translation(tag_lookup_type& q_entry) const
 
     fwd_pkt.is_translated = true;
 
-    q_entry.translate_issued = lower_translate->add_rq(fwd_pkt);
+    q_entry.translate_issued = translation_channel->add_rq(fwd_pkt);
     if constexpr (champsim::debug_print) {
       if (q_entry.translate_issued) {
         fmt::print("[TRANSLATE] do_issue_translation instr_id: {} paddr: {} vaddr: {} type: {}\n", q_entry.instr_id, q_entry.address, q_entry.v_address,
@@ -804,6 +885,8 @@ void CACHE::impl_prefetcher_final_stats() const
 void CACHE::impl_prefetcher_branch_operate(champsim::address ip, uint8_t branch_type, champsim::address branch_target) const
 {
   std::for_each(pref_module_pimpl.begin(), pref_module_pimpl.end(), [&](const auto pref) { pref->prefetcher_branch_operate(ip, branch_type, branch_target); });
+  if (std::any_of(pref_module_pimpl.begin(), pref_module_pimpl.end(), [](const auto* p) { return !p->prefetcher_cycle_is_idle(); }))
+    const_cast<CACHE*>(this)->wake_time = {}; // the hook may have changed state
 }
 
 void CACHE::impl_initialize_replacement() const
@@ -853,6 +936,7 @@ void CACHE::initialize()
 
 void CACHE::begin_phase()
 {
+  may_sleep = (lower_channel == nullptr || lower_channel->has_receiver()) && (translation_channel == nullptr || translation_channel->has_receiver());
   stats_type new_roi_stats;
   stats_type new_sim_stats;
 
@@ -910,7 +994,7 @@ void CACHE::end_simulation()
 template <typename T>
 bool CACHE::should_activate_prefetcher(const T& pkt) const
 {
-  return !pkt.prefetch_from_this && std::count(std::begin(pref_activate_mask), std::end(pref_activate_mask), pkt.type) > 0;
+  return !pkt.prefetch_from_this && ((pref_activate_bits >> champsim::to_underlying(pkt.type)) & 1);
 }
 
 // LCOV_EXCL_START Exclude the following function from LCOV
@@ -919,7 +1003,7 @@ void CACHE::print_deadlock()
   std::string_view mshr_write{"instr_id: {} address: {} v_addr: {} type: {} ready: {}"};
   auto mshr_pack = [time = current_time](const auto& entry) {
     return std::tuple{entry.instr_id, entry.address, entry.v_address, access_type_names.at(champsim::to_underlying(entry.type)),
-                      entry.data_promise.is_ready_at(time)};
+                      entry.ready_time <= time};
   };
 
   std::string_view tag_check_write{"instr_id: {} address: {} v_addr: {} is_translated: {} translate_issued: {} event_cycle: {}"};
@@ -928,7 +1012,7 @@ void CACHE::print_deadlock()
                       entry.is_translated, entry.translate_issued, entry.event_cycle.time_since_epoch() / period};
   };
 
-  champsim::range_print_deadlock(MSHR, NAME + "_MSHR", mshr_write, mshr_pack);
+  champsim::range_print_deadlock(MSHR.entries, NAME + "_MSHR", mshr_write, mshr_pack);
   champsim::range_print_deadlock(inflight_tag_check, NAME + "_tags", tag_check_write, tag_check_pack);
   champsim::range_print_deadlock(translation_stash, NAME + "_translation", tag_check_write, tag_check_pack);
 
