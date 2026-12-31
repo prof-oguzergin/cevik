@@ -120,12 +120,16 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
 
   unsigned completed_mem_ops = 0;
   int num_reg_dependent = 0;
+  std::array<uint16_t, 4> lq_slots{};
+  uint8_t num_lq_slots = 0;
+  uint64_t sq_sequence = 0; // sequence number of its first store in the SQ
 
   champsim::bounded_array<PHYSICAL_REGISTER_ID, 4> destination_registers = {}; // output registers
   champsim::bounded_array<PHYSICAL_REGISTER_ID, 4> source_registers = {};      // input registers
 
   champsim::bounded_array<champsim::address, 4> destination_memory = {};
   champsim::bounded_array<champsim::address, 4> source_memory = {};
+
 
 private:
   template <typename T>

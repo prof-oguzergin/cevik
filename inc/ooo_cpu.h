@@ -38,6 +38,7 @@
 #include "champsim.h"
 #include "channel.h"
 #include "core_stats.h"
+#include "flat_queue.h"
 #include "deque_replacements.h"
 #include "instruction.h"
 #include "modules.h"
@@ -64,20 +65,20 @@ public:
   bool issue_write(request_type& packet);
 };
 
-struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
+struct LSQ_ENTRY {
+  static constexpr uint16_t NO_LINK = std::numeric_limits<uint16_t>::max();
+
+  uint64_t instr_id = 0;
   champsim::address virtual_address{};
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{champsim::chrono::clock::time_point::max()};
+  uint64_t producer_id = std::numeric_limits<uint64_t>::max();
 
+  ooo_model_instr* rob_entry = nullptr; // its ROB entry (ring_deque never moves its items)
+  // store: list of the loads that wait for it (LQ slots); load: next entry of that list
+  uint16_t first_dependent = NO_LINK, last_dependent = NO_LINK, next_dependent = NO_LINK;
   std::array<uint8_t, 2> asid = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
   bool fetch_issued = false;
-
-  uint64_t producer_id = std::numeric_limits<uint64_t>::max();
-  std::vector<std::reference_wrapper<std::optional<LSQ_ENTRY>>> lq_depend_on_me{};
-
-  LSQ_ENTRY(champsim::address addr, champsim::program_ordered<LSQ_ENTRY>::id_type id, champsim::address ip, std::array<uint8_t, 2> asid);
-  void finish(ooo_model_instr& rob_entry) const;
-  ooo_model_instr& finish(champsim::ring_deque<ooo_model_instr>::iterator begin, champsim::ring_deque<ooo_model_instr>::iterator end) const;
 };
 
 // cpu
@@ -121,13 +122,28 @@ public:
   // instructions that can execute and instructions that have finished, both in program order, and counters
   std::vector<ooo_model_instr*> ready_instrs, finished_instrs;
   long num_scheduled = 0, num_unexecuted = 0; // number of scheduled instructions at the front of the ROB, and how many of them are not executed
-  std::size_t lq_occupancy = 0;               // number of occupied LQ entries
-  bool lq_may_issue = false, predict_branches_only = false;
+  bool predict_branches_only = false;
   static void insert_in_order(std::vector<ooo_model_instr*>& v, ooo_model_instr& x);
   void check_finished(ooo_model_instr& x);
 
-  std::vector<std::optional<LSQ_ENTRY>> LQ;
-  champsim::contiguous_deque<LSQ_ENTRY> SQ;
+  std::vector<LSQ_ENTRY> LQ;
+  champsim::ring_bitmap lq_free, lq_ready, lq_inflight; // free; waits to be sent; waits for data
+  champsim::flat_queue<LSQ_ENTRY> SQ;
+  struct released_load { uint64_t store_sequence; uint16_t lq_slot; };
+  // LQ slots released by stores that have finished but are still in the SQ; read only by print_deadlock()
+  champsim::flat_queue<released_load> sq_released_loads;
+  uint64_t sq_front_sequence = 0;           // sequence number of SQ.front()
+  std::size_t sq_num_fetch_issued = 0;      // number of entries at the front with fetch_issued set
+  std::array<uint16_t, 256> sq_filter = {}; // number of SQ entries for each hash of the address
+  static std::size_t filter_index(champsim::address x) { const auto a = x.to<uint64_t>(); return ((a >> 3) ^ (a >> 11)) & 255; }
+
+  unsigned block_shift = static_cast<unsigned>(LOG2_BLOCK_SIZE);
+  uint64_t block_of(champsim::address a) const { return a.to<uint64_t>() >> block_shift; }
+  void finish_mem_op(ooo_model_instr* x)
+  {
+    ++x->completed_mem_ops;
+    check_finished(*x);
+  }
 
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;
@@ -221,7 +237,8 @@ public:
         DIB(builder.get_parameter<uint32_t>("dib_set"), builder.get_parameter<uint32_t>("dib_way"),
             {champsim::data::bits{champsim::lg2(builder.get_parameter<std::size_t>("dib_window"))}},
             {champsim::data::bits{champsim::lg2(builder.get_parameter<std::size_t>("dib_window"))}}),
-        LQ(builder.get_parameter<uint32_t>("lq_size")), IFETCH_BUFFER_SIZE(builder.get_parameter<uint32_t>("ifetch_buffer_size")),
+        LQ(builder.get_parameter<uint32_t>("lq_size")), lq_free(std::size(LQ)), lq_ready(std::size(LQ)), lq_inflight(std::size(LQ)),
+            IFETCH_BUFFER_SIZE(builder.get_parameter<uint32_t>("ifetch_buffer_size")),
         DISPATCH_BUFFER_SIZE(builder.get_parameter<uint32_t>("dispatch_buffer_size")),
         DECODE_BUFFER_SIZE(builder.get_parameter<uint32_t>("decode_buffer_size")), REGISTER_FILE_SIZE(builder.get_parameter<uint32_t>("register_file_size")),
         ROB_SIZE(builder.get_parameter<uint32_t>("rob_size")), SQ_SIZE(builder.get_parameter<uint32_t>("sq_size")),
