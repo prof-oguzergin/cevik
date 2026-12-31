@@ -129,6 +129,9 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
 
   // internal links of the core
   std::array<uint32_t, 4> next_waiter{}; // next node that waits for the same register (ring slot * 4 + source index)
+  std::array<uint16_t, 4> lq_slots{};
+  uint8_t num_lq_slots = 0;
+  uint64_t sq_sequence = 0; // sequence number of its first store in the SQ
 
 private:
   template <typename T>

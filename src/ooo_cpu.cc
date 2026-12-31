@@ -25,13 +25,11 @@
 #include <fmt/core.h>
 #include <fmt/ranges.h>
 
-#include "bandwidth.h"
 #include "cache.h"
 #include "champsim.h"
 #include "deadlock.h"
 #include "event_listeners.h"
 #include "instruction.h"
-#include "util/span.h"
 
 namespace
 {
@@ -69,10 +67,16 @@ O3_CPU::O3_CPU(champsim::modules::ModuleBuilder builder)
       ring(ring_size(ROB_SIZE + DISPATCH_BUFFER_SIZE + DECODE_BUFFER_SIZE + DIB_HIT_BUFFER_SIZE + IFETCH_BUFFER_SIZE
                      + static_cast<std::size_t>(IN_QUEUE_SIZE) + 1)),
       ring_mask(std::size(ring) - 1), block_shift(LOG2_BLOCK_SIZE), ready_instrs(std::size(ring)), finished_instrs(std::size(ring)),
-      LQ(get_size(builder, "lq_size")), L1I_bus(cpu, builder.get_parameter<champsim::modules::channel_module*>("fetch_queues")),
+      LQ(get_size(builder, "lq_size")), lq_free(std::size(LQ)), lq_ready(std::size(LQ)), lq_inflight(std::size(LQ)),
+      L1I_bus(cpu, builder.get_parameter<champsim::modules::channel_module*>("fetch_queues")),
       L1D_bus(cpu, builder.get_parameter<champsim::modules::channel_module*>("data_queues")),
       l1i(builder.get_parameter<champsim::modules::cache_module*>("l1i"))
 {
+#if !CHAMPSIM_BITMAPS
+  lq_free.keep_list = false;
+#endif
+  for (std::size_t i = 0; i < std::size(LQ); ++i)
+    lq_free.insert(i);
   if (L1I_bus.lower_level != nullptr)
     L1I_bus.lower_level->senders.push_back(this);
   if (L1D_bus.lower_level != nullptr && L1D_bus.lower_level != L1I_bus.lower_level)
@@ -127,7 +131,9 @@ void O3_CPU::compute_wake_time()
       earliest = x;
   };
   finished_instrs.for_each_from(rob_begin, [&](uint64_t i) { consider(ring[i].ready_time); return true; });
-  static_assert(!CHAMPSIM_SLEEP); // the core cannot sleep in this version
+  lq_ready.for_each_from(0, [&](uint64_t i) { consider(LQ[i].ready_time + duration{1}); return true; });
+  if (sq_num_fetch_issued < std::size(SQ))
+    consider(SQ[sq_num_fetch_issued].ready_time);
   if (schedule_cursor != dispatch_begin)
     consider(instr_at(schedule_cursor).ready_time);
   if (dispatch_begin != decode_begin)
@@ -464,7 +470,7 @@ long O3_CPU::dispatch_instruction()
   // dispatch DISPATCH_WIDTH instructions into the ROB
   while (progress < DISPATCH_WIDTH && dispatch_begin != decode_begin) {
     auto& instr = instr_at(dispatch_begin);
-    if (instr.ready_time > current_time || rob_size() == ROB_SIZE || std::size(LQ) - lq_occupancy < std::size(instr.source_memory)
+    if (instr.ready_time > current_time || rob_size() == ROB_SIZE || static_cast<std::size_t>(lq_free.count) < std::size(instr.source_memory)
         || std::size(instr.destination_memory) + std::size(SQ) > SQ_SIZE)
       break;
     ++dispatch_begin;
@@ -539,19 +545,18 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
   instr.ready_time = finish_time;
 
   // Mark LQ entries as ready to translate
-  if (!instr.source_memory.empty()) for (auto& lq_entry : LQ) {
-    if (lq_entry.has_value() && lq_entry->instr_id == instr.instr_id) {
-      lq_entry->ready_time = finish_time;
-      lq_may_issue |= lq_entry->producer_id == std::numeric_limits<uint64_t>::max(); // a load that waits for a store is never sent
+  for (uint32_t j = 0; j < instr.num_lq_slots; ++j) {
+    const auto q = instr.lq_slots[j];
+    if (auto& lq = LQ[q]; !lq_free.contains(q) && lq.instr_id == instr.instr_id) {
+      lq.ready_time = finish_time;
+      if (lq.producer_id == std::numeric_limits<uint64_t>::max())
+        lq_ready.insert(q);
     }
   }
 
   // Mark SQ entries as ready to translate
-  if (!instr.destination_memory.empty()) for (auto& sq_entry : SQ) {
-    if (sq_entry.instr_id == instr.instr_id) {
-      sq_entry.ready_time = finish_time;
-    }
-  }
+  for (std::size_t j = 0; j < std::size(instr.destination_memory); ++j)
+    SQ[instr.sq_sequence - sq_front_sequence + j].ready_time = finish_time;
 
   if (instr.completed_mem_ops == instr.num_mem_ops())
     finished_instrs.insert(ring_slot(instr));
@@ -564,41 +569,62 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
 void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
 {
   // load
-  for (auto& smem : instr.source_memory) {
-    auto q_entry = std::find_if_not(std::begin(LQ), std::end(LQ), [](const auto& lq_entry) { return lq_entry.has_value(); });
-    assert(q_entry != std::end(LQ));
-    q_entry->emplace(smem, instr.instr_id, instr.ip, instr.asid); // add it to the load queue
-    ++lq_occupancy;
-
-    // Check for forwarding
-    auto sq_it = std::end(SQ); // the first entry of the youngest instruction that writes to the same address
-    for (auto it = std::end(SQ); it != std::begin(SQ);) {
-      --it;
-      if (sq_it != std::end(SQ) && it->instr_id != sq_it->instr_id)
-        break;
-      if (it->virtual_address == smem)
-        sq_it = it;
+  for (auto smem : instr.source_memory) {
+    // Check for forwarding: the youngest instruction that writes to the same address, and its first store if it has two
+    LSQ_ENTRY* store = nullptr;
+    if (sq_filter[filter_index(smem)] != 0) {
+      for (auto i = std::size(SQ); i-- > 0;) {
+        if (store != nullptr && SQ[i].instr_id != store->instr_id)
+          break;
+        if (SQ[i].virtual_address == smem)
+          store = &SQ[i];
+      }
     }
-    if (sq_it != std::end(SQ) && sq_it->virtual_address == smem) {
-      if (sq_it->fetch_issued) { // Store already executed
-        ++instr.completed_mem_ops;
-        q_entry->reset();
-        --lq_occupancy;
-      } else {
-        assert(sq_it->instr_id < instr.instr_id);      // The found SQ entry is a prior store
-        sq_it->lq_depend_on_me.emplace_back(*q_entry); // Forward the load when the store finishes
-        (*q_entry)->producer_id = sq_it->instr_id;     // The load waits on the store to finish
+    if (store != nullptr && store->fetch_issued) { // Store already executed
+      ++instr.completed_mem_ops;
+      // ChampSim fills this slot and frees it at once, which print_deadlock() can show
+      LQ[lq_free.first()].producer_id = std::numeric_limits<uint64_t>::max();
+      continue;
+    }
 
-        if constexpr (champsim::debug_print) {
-          fmt::print("[DISPATCH] {} instr_id: {} waits on: {}\n", __func__, instr.instr_id, sq_it->instr_id);
-        }
+    const auto lq_slot = static_cast<uint16_t>(lq_free.first());
+    assert(lq_slot < std::size(LQ));
+    lq_free.remove(lq_slot);
+    auto& lq_entry = LQ[lq_slot];
+    lq_entry = LSQ_ENTRY{}; // add it to the load queue
+    lq_entry.instr_id = instr.instr_id;
+    lq_entry.virtual_address = smem;
+    lq_entry.ip = instr.ip;
+    lq_entry.asid = instr.asid;
+    lq_entry.instr_slot = ring_slot(instr);
+    instr.lq_slots[instr.num_lq_slots++] = lq_slot;
+
+    if (store != nullptr) {
+      assert(store->instr_id < instr.instr_id); // The found SQ entry is a prior store
+      lq_entry.producer_id = store->instr_id;   // The load waits on the store to finish
+      if (store->last_dependent == LSQ_ENTRY::NO_LINK)
+        store->first_dependent = lq_slot;
+      else
+        LQ[store->last_dependent].next_dependent = lq_slot;
+      store->last_dependent = lq_slot;
+
+      if constexpr (champsim::debug_print) {
+        fmt::print("[DISPATCH] {} instr_id: {} waits on: {}\n", __func__, instr.instr_id, store->instr_id);
       }
     }
   }
 
   // store
-  for (auto& dmem : instr.destination_memory) {
-    SQ.emplace_back(dmem, instr.instr_id, instr.ip, instr.asid); // add it to the store queue
+  instr.sq_sequence = sq_front_sequence + std::size(SQ);
+  for (auto dmem : instr.destination_memory) {
+    LSQ_ENTRY sq_entry{}; // add it to the store queue
+    sq_entry.instr_id = instr.instr_id;
+    sq_entry.virtual_address = dmem;
+    sq_entry.ip = instr.ip;
+    sq_entry.asid = instr.asid;
+    sq_entry.instr_slot = ring_slot(instr);
+    SQ.push_back(sq_entry);
+    ++sq_filter[filter_index(dmem)];
   }
 
   if constexpr (champsim::debug_print) {
@@ -609,47 +635,58 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
 
 long O3_CPU::operate_lsq()
 {
-  champsim::bandwidth store_bw{champsim::bandwidth::maximum_type{SQ_WIDTH}};
+  auto store_bw = SQ_WIDTH;
 
-  const auto complete_id = (rob_begin == dispatch_begin) ? std::numeric_limits<uint64_t>::max() : instr_at(rob_begin).instr_id;
-  auto do_complete = [time = current_time, finished = LSQ_ENTRY::precedes(complete_id), this](const auto& x) {
-    return finished(x) && x.ready_time <= time && this->do_complete_store(x);
-  };
-
-  auto unfetched_begin = std::partition_point(std::begin(SQ), std::end(SQ), [](const auto& x) { return x.fetch_issued; });
-  auto [fetch_begin, fetch_end] =
-      champsim::get_span_p(unfetched_begin, std::end(SQ), store_bw, [time = current_time](const auto& x) { return !x.fetch_issued && x.ready_time <= time; });
-  store_bw.consume(std::distance(fetch_begin, fetch_end));
-  std::for_each(fetch_begin, fetch_end, [time = current_time, this](auto& sq_entry) {
-    this->do_finish_store(sq_entry);
+  while (store_bw > 0 && sq_num_fetch_issued < std::size(SQ) && SQ[sq_num_fetch_issued].ready_time <= current_time) {
+    auto& sq_entry = SQ[sq_num_fetch_issued];
+    do_finish_store(sq_entry);
     sq_entry.fetch_issued = true;
-    sq_entry.ready_time = time;
-  });
+    sq_entry.ready_time = current_time;
+    ++sq_num_fetch_issued;
+    --store_bw;
+  }
 
-  auto [complete_begin, complete_end] = champsim::get_span_p(std::cbegin(SQ), std::cend(SQ), store_bw, do_complete);
-  store_bw.consume(std::distance(complete_begin, complete_end));
-  SQ.erase(complete_begin, complete_end);
-
-  champsim::bandwidth load_bw{champsim::bandwidth::maximum_type{LQ_WIDTH}};
-
-  if (lq_may_issue) {
-    lq_may_issue = false; // until a load is found that is left to be sent
-    for (auto& lq_entry : LQ) {
-      if (!lq_entry.has_value() || lq_entry->producer_id != std::numeric_limits<uint64_t>::max() || lq_entry->fetch_issued
-          || lq_entry->ready_time == champsim::chrono::clock::time_point::max())
-        continue;
-      if (load_bw.has_remaining() && lq_entry->ready_time < current_time) {
-        if (execute_load(*lq_entry)) {
-          load_bw.consume();
-          lq_entry->fetch_issued = true;
-          continue;
-        }
+  if (!SQ.empty()) {
+    const auto complete_id = (rob_begin == dispatch_begin) ? std::numeric_limits<uint64_t>::max() : instr_at(rob_begin).instr_id;
+    std::size_t num_completed = 0;
+    while (store_bw > 0 && num_completed < std::size(SQ)) {
+      const auto& x = SQ[num_completed];
+      if (!(x.instr_id < complete_id && x.ready_time <= current_time))
+        break;
+      if (!do_complete_store(x)) {
+        ++rejected_stores;
+        break;
       }
-      lq_may_issue = true;
+      --sq_filter[filter_index(x.virtual_address)];
+      ++num_completed;
+      --store_bw;
+    }
+    if (num_completed > 0) {
+      SQ.drop_front(num_completed);
+      sq_front_sequence += num_completed;
+      while (!sq_released_loads.empty() && sq_released_loads.front().store_sequence < sq_front_sequence) sq_released_loads.pop_front();
+      sq_num_fetch_issued -= num_completed;
     }
   }
 
-  return store_bw.amount_consumed() + load_bw.amount_consumed();
+  auto load_bw = LQ_WIDTH;
+  if (load_bw > 0)
+    lq_ready.for_each_from(0, [&, this](uint64_t i) {
+      auto& lq_entry = LQ[i];
+      if (lq_entry.ready_time < current_time) {
+        if (execute_load(lq_entry)) {
+          --load_bw;
+          lq_entry.fetch_issued = true;
+          lq_ready.remove(i);
+          lq_inflight.insert(i);
+        } else {
+          ++rejected_loads;
+        }
+      }
+      return load_bw > 0;
+    });
+
+  return (SQ_WIDTH - store_bw) + (LQ_WIDTH - load_bw);
 }
 
 void O3_CPU::finish_mem_op(uint32_t slot)
@@ -661,39 +698,21 @@ void O3_CPU::finish_mem_op(uint32_t slot)
     finished_instrs.insert(slot);
 }
 
-// Binary search in the ROB
-uint32_t O3_CPU::find_rob_slot(uint64_t id) const
-{
-  auto first = rob_begin, count = dispatch_begin - rob_begin;
-  while (count > 0) {
-    const auto half = count / 2;
-    if (ring[(first + half) & ring_mask].instr_id < id) {
-      first += half + 1;
-      count -= half + 1;
-    } else {
-      count = half;
-    }
-  }
-  assert(first != dispatch_begin && ring[first & ring_mask].instr_id == id);
-  return static_cast<uint32_t>(first & ring_mask);
-}
-
 void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
 {
   if constexpr (champsim::debug_print) {
     fmt::print("[SQ] {} instr_id: {} vaddr: {}\n", __func__, sq_entry.instr_id, sq_entry.virtual_address);
   }
 
-  finish_mem_op(find_rob_slot(sq_entry.instr_id));
+  finish_mem_op(sq_entry.instr_slot);
 
   // Release dependent loads
-  for (std::optional<LSQ_ENTRY>& dependent : sq_entry.lq_depend_on_me) {
-    assert(dependent.has_value()); // LQ entry is still allocated
-    assert(dependent->producer_id == sq_entry.instr_id);
-
-    finish_mem_op(find_rob_slot(dependent->instr_id));
-    dependent.reset();
-    --lq_occupancy;
+  for (auto q = sq_entry.first_dependent; q != LSQ_ENTRY::NO_LINK; q = LQ[q].next_dependent) {
+    assert(!lq_free.contains(q)); // LQ entry is still allocated
+    assert(LQ[q].producer_id == sq_entry.instr_id);
+    finish_mem_op(LQ[q].instr_slot);
+    lq_free.insert(q);
+    sq_released_loads.push_back({sq_front_sequence + static_cast<uint64_t>(&sq_entry - SQ.begin()), q});
   }
 }
 
@@ -807,14 +826,15 @@ long O3_CPU::handle_memory_return()
   if (const auto n = std::min(static_cast<std::size_t>(L1D_BANDWIDTH), std::size(l1d_returned)); n > 0) {
     for (std::size_t j = 0; j < n; ++j) {
       const auto b = block_of(l1d_returned[j].v_address);
-      for (auto& lq_entry : LQ) {
-        if (lq_entry.has_value() && lq_entry->fetch_issued && block_of(lq_entry->virtual_address) == b) {
-          finish_mem_op(find_rob_slot(lq_entry->instr_id));
-          lq_entry.reset();
-          --lq_occupancy;
+      lq_inflight.for_each_from(0, [&, this](uint64_t i) {
+        if (block_of(LQ[i].virtual_address) == b) {
+          finish_mem_op(LQ[i].instr_slot);
+          lq_inflight.remove(i);
+          lq_free.insert(i);
           ++progress;
         }
-      }
+        return true;
+      });
       champsim::instr_range::release(l1d_returned[j].waiting);
       ++progress;
     }
@@ -930,6 +950,10 @@ void O3_CPU::print_deadlock()
   reg_allocator.print_deadlock();
 
   // print LQ entry
+  std::vector<std::optional<LSQ_ENTRY>> lq(std::size(LQ));
+  for (std::size_t i = 0; i < std::size(LQ); ++i)
+    if (!lq_free.contains(i))
+      lq[i] = LQ[i];
   auto lq_pack = [period = clock_period](const auto& entry) {
     std::string depend_id{"-"};
     if (entry->producer_id != std::numeric_limits<uint64_t>::max()) {
@@ -939,14 +963,21 @@ void O3_CPU::print_deadlock()
   };
   std::string_view lq_fmt{"instr_id: {} address: {} fetch_issued: {} event_cycle: {} waits on {}"};
 
-  auto sq_pack = [period = clock_period](const auto& entry) {
+  // called once for each entry, in the order of the SQ
+  auto sq_pack = [period = clock_period, this, store_sequence = sq_front_sequence](const auto& entry) mutable {
     std::vector<uint64_t> depend_ids;
-    std::transform(std::begin(entry.lq_depend_on_me), std::end(entry.lq_depend_on_me), std::back_inserter(depend_ids),
-                   [](const std::optional<LSQ_ENTRY>& lq_entry) { return lq_entry->producer_id; });
+    if (!entry.fetch_issued)
+      for (auto q = entry.first_dependent; q != LSQ_ENTRY::NO_LINK; q = LQ[q].next_dependent)
+        depend_ids.push_back(LQ[q].producer_id);
+    else
+      for (const auto& x : sq_released_loads)
+        if (x.store_sequence == store_sequence)
+          depend_ids.push_back(LQ[x.lq_slot].producer_id);
+    ++store_sequence;
     return std::tuple{entry.instr_id, entry.virtual_address, entry.fetch_issued, entry.ready_time.time_since_epoch() / period, depend_ids};
   };
   std::string_view sq_fmt{"instr_id: {} address: {} fetch_issued: {} event_cycle: {} LQ waiting: {}"};
-  champsim::range_print_deadlock(LQ, "cpu" + std::to_string(cpu) + "_LQ", lq_fmt, lq_pack);
+  champsim::range_print_deadlock(lq, "cpu" + std::to_string(cpu) + "_LQ", lq_fmt, lq_pack);
   champsim::range_print_deadlock(SQ, "cpu" + std::to_string(cpu) + "_SQ", sq_fmt, sq_pack);
 }
 // LCOV_EXCL_STOP

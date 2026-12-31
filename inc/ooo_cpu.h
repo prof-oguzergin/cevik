@@ -24,10 +24,7 @@
 #endif
 
 #include <array>
-#include <deque>
-#include <functional>
 #include <limits>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,7 +33,6 @@
 #include "channel.h"
 #include "core_stats.h"
 #include "flat_queue.h"
-#include "deque_replacements.h"
 #include "instruction.h"
 #include "modules.h"
 #include "operable.h"
@@ -62,21 +58,20 @@ public:
   bool issue_write(request_type& packet);
 };
 
-struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
+struct LSQ_ENTRY {
+  static constexpr uint16_t NO_LINK = std::numeric_limits<uint16_t>::max();
+
+  uint64_t instr_id = 0;
   champsim::address virtual_address{};
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{champsim::chrono::clock::time_point::max()};
+  uint64_t producer_id = std::numeric_limits<uint64_t>::max();
 
+  uint32_t instr_slot = 0; // its position in the ring
+  // store: list of the loads that wait for it (LQ slots); load: next entry of that list
+  uint16_t first_dependent = NO_LINK, last_dependent = NO_LINK, next_dependent = NO_LINK;
   std::array<uint8_t, 2> asid = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
   bool fetch_issued = false;
-
-  uint64_t producer_id = std::numeric_limits<uint64_t>::max();
-  std::vector<std::reference_wrapper<std::optional<LSQ_ENTRY>>> lq_depend_on_me{};
-
-  LSQ_ENTRY(champsim::address addr, champsim::program_ordered<LSQ_ENTRY>::id_type id, champsim::address local_ip, std::array<uint8_t, 2> local_asid)
-      : champsim::program_ordered<LSQ_ENTRY>{id}, virtual_address(addr), ip(local_ip), asid(local_asid)
-  {
-  }
 };
 
 // cpu
@@ -185,11 +180,16 @@ public:
   long num_unexecuted = 0;                             // number of instructions that are scheduled but not executed
   champsim::ring_bitmap ready_instrs, finished_instrs; // can execute; executed and all memory operations finished
 
-  std::vector<std::optional<LSQ_ENTRY>> LQ;
-  champsim::contiguous_deque<LSQ_ENTRY> SQ;
-  std::size_t lq_occupancy = 0; // number of occupied LQ entries
-  bool lq_may_issue = false;
-  uint32_t find_rob_slot(uint64_t id) const;
+  std::vector<LSQ_ENTRY> LQ;
+  champsim::ring_bitmap lq_free, lq_ready, lq_inflight; // free; waits to be sent; waits for data
+  champsim::flat_queue<LSQ_ENTRY> SQ;
+  struct released_load { uint64_t store_sequence; uint16_t lq_slot; };
+  // LQ slots released by stores that have finished but are still in the SQ; read only by print_deadlock()
+  champsim::flat_queue<released_load> sq_released_loads;
+  uint64_t sq_front_sequence = 0;           // sequence number of SQ.front()
+  std::size_t sq_num_fetch_issued = 0;      // number of entries at the front with fetch_issued set
+  std::array<uint16_t, 256> sq_filter = {}; // number of SQ entries for each hash of the address
+  static std::size_t filter_index(champsim::address x) { const auto a = x.to<uint64_t>(); return ((a >> 3) ^ (a >> 11)) & 255; }
 
   RegisterAllocator reg_allocator{REGISTER_FILE_SIZE};
 
