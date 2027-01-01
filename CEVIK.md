@@ -1,14 +1,14 @@
-# Cevik: ChampSim with identical output in less time
+# Çevik: ChampSim with identical output in less time
 
-Cevik (Turkish *çevik*, "agile", pronounced *cheh-VICK*) is a faster version of [ChampSim](https://github.com/ChampSim/ChampSim). It simulates the same processor and prints the same output, byte for byte. It accepts the same configuration files, traces, and modules.
+Çevik (Turkish for "agile", pronounced *cheh-VICK*) is a faster version of [ChampSim](https://github.com/ChampSim/ChampSim). It simulates the same processor and prints the same output, byte for byte. It accepts the same configuration files, traces, and modules.
 
-Cevik is based on revision `56f0d18b` of the ChampSim branch `develop`. The paper [*Çevik: A Faster ChampSim with Byte-for-Byte Identical Output*](https://arxiv.org/abs/2612.50289) (Oğuz Ergin) describes the changes and measures each of them.
+Çevik is based on revision `56f0d18b` of the ChampSim branch `develop`. The paper [*Çevik: A Faster ChampSim with Byte-for-Byte Identical Output*](https://arxiv.org/abs/2612.50289) (Oğuz Ergin) describes the changes and measures each of them.
 
-With the default build and one core, Cevik simulates about 3.1 million instructions per second, and the original about 0.23 million (geometric mean over nine SPEC CPU 2017 traces, one configuration, processor of our test machine). The gain depends on the trace, the configuration, and the modules.
+With the default build and one core, Çevik simulates about 3.1 million instructions per second, and the original about 0.23 million (geometric mean over nine SPEC CPU 2017 traces, one configuration, processor of our test machine). The gain depends on the trace, the configuration, and the modules.
 
 ## Build and run
 
-Cevik is built and used like ChampSim:
+Çevik is built and used like ChampSim:
 
 ```
 git submodule update --init
@@ -30,7 +30,7 @@ The memory allocator tcmalloc is optional. `-march=native` makes the binary spec
 
 ## Your own modules
 
-A module that was written for this revision of ChampSim works without a change. By default, Cevik calls it as often as the original does.
+A module that was written for this revision of ChampSim works without a change. By default, Çevik calls it as often as the original does.
 
 A module can make a promise to gain speed. Each promise is one function that returns `true`:
 
@@ -46,13 +46,13 @@ A prefetcher whose `prefetcher_cycle_operate()` is empty can always return `true
 bool prefetcher_cycle_is_idle() const override { return true; }
 ```
 
-A prefetcher with a queue returns `true` while the queue is empty. A prefetcher that plans to act at a certain time must return `false` while such a time is pending. Cevik asks a prefetcher again during the run. It asks a replacement policy and a branch predictor only once, when they are built.
+A prefetcher with a queue returns `true` while the queue is empty. A prefetcher that plans to act at a certain time must return `false` while such a time is pending. Çevik asks a prefetcher again during the run. It asks a replacement policy and a branch predictor only once, when they are built.
 
 If you are not sure, make no promise. The output is then correct, and the simulation is only slower.
 
 ### A known error in `spp_dev`
 
-The prefetcher `spp_dev` of ChampSim accesses memory outside an array if the cache has few MSHRs. We saw it with 32 MSHRs in the L2 cache, and not with 64. The output of ChampSim and of Cevik can then depend on the compiler and the memory allocator, and two runs of the same binary can differ. Cevik keeps the module unchanged, so that its output can be compared with the original. A correction is in ChampSim pull request 737. Use at least 64 MSHRs when you compare outputs with this prefetcher.
+The prefetcher `spp_dev` of ChampSim accesses memory outside an array if the cache has few MSHRs. We saw it with 32 MSHRs in the L2 cache, and not with 64. The output of ChampSim and of Çevik can then depend on the compiler and the memory allocator, and two runs of the same binary can differ. Çevik keeps the module unchanged, so that its output can be compared with the original. A correction is in ChampSim pull request 737. Use at least 64 MSHRs when you compare outputs with this prefetcher.
 
 ### Check a promise: the shadow mode
 
@@ -103,7 +103,7 @@ Four switches in `inc/build_switches.h` change one part at compile time. `CHAMPS
 
 ## Check that the output is identical
 
-Build the original ChampSim (revision `56f0d18b`) and Cevik with the test modules:
+Build the original ChampSim (revision `56f0d18b`) and Çevik with the test modules:
 
 ```
 # in both trees
@@ -160,7 +160,7 @@ You can also name single stages. `platform` checks the traces and describes the 
 | Table 2, identical output | `tests` | `paper.py table2` | 2 hours with two processes |
 | Section 5, memory checks | `sanitize` | none, see `OUT/sanitize.txt` | 10 minutes |
 | Figure 2, idle updates; costs of idle updates in Section 7.2 | `idle` | `paper.py figure2`, `summary.py` | 25 minutes |
-| Table 4, from the original to Cevik | `one original` | `paper.py table4` | 1 hour |
+| Table 4, from the original to Çevik | `one original` | `paper.py table4` | 1 hour |
 | Figure 6, each trace | `sweep` | `paper.py figure6` | 1.5 hours |
 | Figure 7, each step | `one sweep` | `paper.py figure7` | (as above) |
 | Table 5 and Figure 8, six orders | `sweep` | `paper.py table5 figure8` | (as above) |
@@ -190,7 +190,7 @@ The README in `cevik/results` describes the files with the raw measurements.
 
 ## Cite
 
-If you use Cevik, please cite this paper together with the ChampSim paper, which is given in the [README](README.md):
+If you use Çevik, please cite this paper together with the ChampSim paper, which is given in the [README](README.md):
 
 ```bibtex
 @misc{ergin2026cevik,
@@ -210,4 +210,4 @@ Please open an issue in this repository, not in the ChampSim repository. The mos
 
 ## License
 
-Cevik has the license of ChampSim (Apache 2.0, see `LICENSE`). Files that differ from the original have a note after the license header.
+Çevik has the license of ChampSim (Apache 2.0, see `LICENSE`). Files that differ from the original have a note after the license header.
