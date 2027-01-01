@@ -2,7 +2,7 @@
 
 Cevik (Turkish *çevik*, "agile", pronounced *cheh-VICK*) is a faster version of [ChampSim](https://github.com/ChampSim/ChampSim). It simulates the same processor and prints the same output, byte for byte. It accepts the same configuration files, traces, and modules.
 
-Cevik is based on revision `56f0d18b` of the ChampSim branch `develop`. The paper *Faster Cycle-Level Processor Simulation with Identical Output: A Stepwise Evaluation in ChampSim* (Oguz Ergin) describes the changes and measures each of them.
+Cevik is based on revision `56f0d18b` of the ChampSim branch `develop`. The paper [*Çevik: A Faster ChampSim with Byte-for-Byte Identical Output*](https://arxiv.org/abs/2612.50289) (Oğuz Ergin) describes the changes and measures each of them.
 
 With the default build and one core, Cevik simulates about 3.1 million instructions per second, and the original about 0.23 million (geometric mean over nine SPEC CPU 2017 traces, one configuration, processor of our test machine). The gain depends on the trace, the configuration, and the modules.
 
@@ -187,6 +187,26 @@ The times are those of our machine, without the time in which the script waits f
 **What to expect.** The outputs of all versions must be identical to each other on every machine. The only exception that we know is `spp_dev` with few MSHRs (see above). The speedups depend on the processor and the compiler, so they will differ somewhat from those of the paper.
 
 The README in `cevik/results` describes the files with the raw measurements.
+
+## Cite
+
+If you use Cevik, please cite this paper together with the ChampSim paper, which is given in the [README](README.md):
+
+```bibtex
+@misc{ergin2026cevik,
+  author        = {O{\u{g}}uz Ergin},
+  title         = {{\c{C}}evik: A Faster {ChampSim} with Byte-for-Byte Identical Output},
+  year          = {2026},
+  eprint        = {2612.50289},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AR},
+  doi           = {10.48550/arXiv.2612.50289}
+}
+```
+
+## Problems and questions
+
+Please open an issue in this repository, not in the ChampSim repository. The most useful report contains the configuration file, the name of the trace, and the first line in which the two outputs differ.
 
 ## License
 
